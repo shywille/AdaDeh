@@ -527,6 +527,38 @@
       transition: width 0.08s linear;
     }
 
+    /* Sticky pending connection bar (selalu terlihat jelas di mobile & desktop) */
+    .pending-bar {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px 10px;
+      padding: 8px 14px;
+      border-top: 1px solid #254a66;
+      background: #0d161d;
+      font-size: 12px;
+      color: var(--cyan);
+      flex-shrink: 0;
+    }
+
+    .pending-bar.is-active {
+      display: flex;
+    }
+
+    .pending-text {
+      flex: 1 1 200px;
+      min-width: 0;
+      word-break: break-word;
+    }
+
+    .pending-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
     /* ==================== FOOTER INPUT BAR ==================== */
     .input-bar {
       display: flex;
@@ -723,6 +755,10 @@
         padding: 10px;
       }
 
+      .pending-bar {
+        padding: 8px 10px;
+      }
+
       .msg-line {
         flex-wrap: wrap;
         gap: 2px 6px;
@@ -811,6 +847,15 @@
       <span id="transferPct">0%</span>
     </div>
 
+    <!-- Bar notifikasi permintaan koneksi masuk (selalu terlihat di atas kolom input) -->
+    <div class="pending-bar" id="pendingBar" role="status" aria-live="polite">
+      <span class="pending-text" id="pendingText">// permintaan koneksi...</span>
+      <div class="pending-actions">
+        <button type="button" class="term-btn" id="pendingYesBtn">yes</button>
+        <button type="button" class="term-btn term-btn-danger" id="pendingNoBtn">no</button>
+      </div>
+    </div>
+
     <!-- Footer input bar -->
     <footer class="input-bar">
       <input
@@ -878,6 +923,9 @@
       const MAX_IMAGE_DIM = 1280;               // Batas lebar/tinggi maksimal foto (px)
       const IMAGE_COMPRESS_RATIO = 0.22;        // Kompresi 22% (pengurangan kualitas 22%)
       const IMAGE_COMPRESS_QUALITY = 1 - IMAGE_COMPRESS_RATIO; // 0.78
+      const OPEN_TIMEOUT_MS = 20000;            // Timeout pembukaan DataChannel WebRTC
+      const ICE_DISCONNECT_GRACE_MS = 4000;     // Toleransi putus sementara di jaringan mobile
+      const PEER_RECONNECT_DELAYS = [2000, 4000, 6000, 10000, 15000];
       const MAX_ID_RETRIES = 4;
 
       const PEER_CONFIG = {
@@ -901,9 +949,14 @@
         connRole: '',               // '' | 'outgoing' | 'incoming'
         approved: false,            // true hanya setelah peer tujuan membalas "yes"
         requestPrompted: false,     // cegah prompt permintaan koneksi ganda
+        pendingDecision: '',        // '' | 'accept' jika user balas yes sebelum DataChannel terbuka
         activePeerId: '',           // peerId sesi aktif yang sudah disetujui
         historyLoadPromise: null,
         promptTimer: null,
+        openTimeoutTimer: null,
+        iceDisconnectTimer: null,
+        peerReconnectTimer: null,
+        peerReconnectAttempts: 0,
         heldLockRelease: null,
         activeObjectUrls: new Set(),
         incomingTransfers: new Map(),
@@ -927,6 +980,10 @@
         transferText: document.getElementById('transferText'),
         transferFill: document.getElementById('transferFill'),
         transferPct: document.getElementById('transferPct'),
+        pendingBar: document.getElementById('pendingBar'),
+        pendingText: document.getElementById('pendingText'),
+        pendingYesBtn: document.getElementById('pendingYesBtn'),
+        pendingNoBtn: document.getElementById('pendingNoBtn'),
         mediaFileInput: document.getElementById('mediaFileInput'),
         mediaBtn: document.getElementById('mediaBtn'),
         messageInput: document.getElementById('messageInput'),
@@ -1716,6 +1773,97 @@
       }
 
       // ==================== PEERJS (P2P + CHUNKED MEDIA) ====================
+      function isCoarsePointer() {
+        return typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+      }
+
+      function clearPeerReconnectTimer() {
+        if (state.peerReconnectTimer) {
+          clearTimeout(state.peerReconnectTimer);
+          state.peerReconnectTimer = null;
+        }
+      }
+
+      function schedulePeerReconnect(peer) {
+        clearPeerReconnectTimer();
+        if (!peer || peer.destroyed || !peer.disconnected) return;
+        if (state.peerReconnectAttempts >= PEER_RECONNECT_DELAYS.length) {
+          logSystem('// peringatan: gagal menyambung ulang ke signaling server. refresh halaman jika masalah berlanjut.', 'error');
+          return;
+        }
+        const delay = PEER_RECONNECT_DELAYS[state.peerReconnectAttempts];
+        state.peerReconnectAttempts += 1;
+        state.peerReconnectTimer = setTimeout(() => {
+          state.peerReconnectTimer = null;
+          if (state.peer === peer && !peer.destroyed && peer.disconnected) {
+            try {
+              peer.reconnect();
+            } catch (_) {
+              // akan dicoba ulang lewat event disconnected bila perlu
+            }
+          }
+        }, delay);
+      }
+
+      function tryReconnectSignalingNow() {
+        const peer = state.peer;
+        if (!peer || peer.destroyed || !peer.disconnected) return;
+        clearPeerReconnectTimer();
+        state.peerReconnectAttempts = 0;
+        try {
+          peer.reconnect();
+        } catch (_) {
+          // abaikan
+        }
+      }
+
+      function isConnectionHealthy(conn) {
+        if (!conn) return false;
+        const dc = conn.dataChannel;
+        if (dc && (dc.readyState === 'closing' || dc.readyState === 'closed')) {
+          return false;
+        }
+        const pc = conn.peerConnection;
+        if (pc) {
+          if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed' || pc.iceConnectionState === 'disconnected') {
+            return false;
+          }
+          if (pc.connectionState === 'failed' || pc.connectionState === 'closed' || pc.connectionState === 'disconnected') {
+            return false;
+          }
+        }
+        return true;
+      }
+
+      function closeConnSilentlyWithBusyMsg(incomingConn, msg) {
+        const sendAndClose = () => {
+          try {
+            if (msg) incomingConn.send({ type: 'system', text: msg });
+          } catch (_) {
+            // abaikan jika sudah tertutup
+          }
+          setTimeout(() => {
+            try { incomingConn.close(); } catch (_) {}
+          }, 150);
+        };
+        if (incomingConn.open) {
+          sendAndClose();
+        } else {
+          incomingConn.on('open', sendAndClose);
+        }
+      }
+
+      function showPendingBar(text, allowYes = true) {
+        el.pendingBar.classList.add('is-active');
+        el.pendingText.textContent = text;
+        el.pendingYesBtn.disabled = !allowYes;
+      }
+
+      function hidePendingBar() {
+        el.pendingBar.classList.remove('is-active');
+        el.pendingYesBtn.disabled = false;
+      }
+
       function initPeer(customId) {
         if (typeof Peer === 'undefined') {
           el.myPeerId.textContent = 'unavailable';
@@ -1723,6 +1871,9 @@
           logSystem('// error: gagal memuat PeerJS dari CDN. periksa koneksi internet lalu refresh halaman.', 'error');
           return;
         }
+
+        clearPeerReconnectTimer();
+        state.peerReconnectAttempts = 0;
 
         if (state.peer) {
           try {
@@ -1741,6 +1892,9 @@
         state.peer = peer;
 
         peer.on('open', (id) => {
+          if (state.peer !== peer) return;
+          clearPeerReconnectTimer();
+          state.peerReconnectAttempts = 0;
           state.myId = id;
           state.idRetries = 0;
           try { sessionStorage.setItem(SESSION_ID_KEY, id); } catch (_) {}
@@ -1756,55 +1910,60 @@
         });
 
         peer.on('connection', (incomingConn) => {
-          // Tolak koneksi baru jika sedang terhubung atau sedang memproses permintaan lain
-          if (state.conn && (state.conn.open || state.status === 'connecting')) {
-            incomingConn.on('open', () => {
-              try {
-                incomingConn.send({ type: 'system', text: 'Peer sedang sibuk dengan sesi atau permintaan lain.' });
-              } catch (_) {
-                // abaikan jika sudah tertutup
-              }
-              setTimeout(() => {
-                try { incomingConn.close(); } catch (_) {}
-              }, 150);
-            });
-            logSystem(`// koneksi masuk dari ${incomingConn.peer} ditolak (sedang sibuk dengan ${state.conn.peer}).`);
-            return;
-          }
+          if (state.peer !== peer) return;
 
-          if (state.conn) {
-            cleanupConnection();
+          const existing = state.conn;
+          if (existing) {
+            const isSamePeer = existing.peer === incomingConn.peer;
+            const existingHealthy = isConnectionHealthy(existing);
+            const existingActive = existing.open || state.status === 'connecting';
+
+            if (isSamePeer) {
+              // Glare: kedua pihak menekan connect bersamaan sebelum disetujui
+              if (state.connRole === 'outgoing' && !state.approved && state.myId && state.myId < incomingConn.peer) {
+                setTimeout(() => {
+                  try { incomingConn.close(); } catch (_) {}
+                }, 150);
+                return;
+              }
+              // Reconnect dari peer yang sama (sering terjadi di mobile saat putus tanpa event close)
+              logSystem(`// permintaan koneksi baru dari ${incomingConn.peer} menggantikan sesi lama.`, 'info');
+              cleanupConnection();
+            } else if (existingActive && existingHealthy) {
+              closeConnSilentlyWithBusyMsg(incomingConn, 'Peer sedang sibuk dengan sesi atau permintaan lain.');
+              logSystem(`// koneksi masuk dari ${incomingConn.peer} ditolak (sedang sibuk dengan ${existing.peer}).`);
+              return;
+            } else {
+              // Sesi lama sudah mati/stale -> bersihkan agar permintaan baru bisa masuk
+              cleanupConnection();
+            }
           }
 
           state.conn = incomingConn;
           state.connRole = 'incoming';
           state.approved = false;
           state.requestPrompted = false;
+          state.pendingDecision = '';
           state.activePeerId = '';
           el.messageInput.placeholder = PENDING_REPLY_PLACEHOLDER;
           setStatus('connecting', 'pending');
           bindConnection(incomingConn);
+          promptIncomingRequest(incomingConn.peer, Boolean(incomingConn.open));
         });
 
         peer.on('disconnected', () => {
-          if (state.status !== 'connected') {
-            setStatus('disconnected');
+          if (state.peer !== peer) return;
+          if (!state.conn || !state.approved || !isConnectionHealthy(state.conn)) {
+            if (state.status !== 'connecting') {
+              setStatus('disconnected');
+            }
           }
           logSystem('// peringatan: terputus dari signaling server PeerJS. mencoba menyambung ulang...', 'error');
-          if (peer && !peer.destroyed) {
-            setTimeout(() => {
-              if (peer && !peer.destroyed && peer.disconnected) {
-                try {
-                  peer.reconnect();
-                } catch (_) {
-                  // abaikan
-                }
-              }
-            }, 2000);
-          }
+          schedulePeerReconnect(peer);
         });
 
         peer.on('error', (err) => {
+          if (state.peer !== peer) return;
           const type = err && err.type ? err.type : 'unknown';
 
           if (type === 'unavailable-id' && state.idRetries < MAX_ID_RETRIES) {
@@ -1827,7 +1986,13 @@
             humanMsg = 'format ID tidak valid.';
           } else if (type === 'network' || type === 'server-error' || type === 'socket-error') {
             humanMsg = 'gagal terhubung ke signaling server PeerJS. periksa koneksi internet.';
-            if (state.status === 'connecting') setStatus('disconnected');
+            if (state.status === 'connecting' && (!state.conn || !state.conn.open)) {
+              cleanupConnection();
+              setStatus('disconnected');
+            } else if (state.status !== 'connected' || !isConnectionHealthy(state.conn)) {
+              setStatus('disconnected');
+            }
+            schedulePeerReconnect(peer);
           } else if (type === 'browser-incompatible') {
             humanMsg = 'browser ini tidak mendukung WebRTC DataChannel.';
           }
@@ -1843,7 +2008,31 @@
         }
       }
 
-      function promptIncomingRequest(peerId) {
+      function clearOpenTimeoutTimer() {
+        if (state.openTimeoutTimer) {
+          clearTimeout(state.openTimeoutTimer);
+          state.openTimeoutTimer = null;
+        }
+      }
+
+      function clearIceDisconnectTimer() {
+        if (state.iceDisconnectTimer) {
+          clearTimeout(state.iceDisconnectTimer);
+          state.iceDisconnectTimer = null;
+        }
+      }
+
+      function promptIncomingRequest(peerId, isChannelOpen = false) {
+        const barMsg = isChannelOpen
+          ? `// ${peerId} ingin connect — balas "yes" atau "no"`
+          : `// ${peerId} ingin connect — balas "yes" atau "no" (menyiapkan P2P...)`;
+
+        if (state.pendingDecision === 'accept') {
+          showPendingBar(`// disetujui — menunggu jalur P2P dengan ${peerId} terbuka...`, false);
+        } else {
+          showPendingBar(barMsg, true);
+        }
+
         if (state.requestPrompted) return;
         state.requestPrompted = true;
         clearPromptTimer();
@@ -1851,19 +2040,30 @@
           `// ${peerId} ingin connect dengan Anda. balas "yes" di chat untuk menerima atau "no" untuk menolak.`,
           'info'
         );
-        el.messageInput.focus();
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => scrollToBottom());
+        } else {
+          scrollToBottom();
+        }
+        if (!isCoarsePointer()) {
+          el.messageInput.focus();
+        }
       }
 
       function resetConnectionState() {
         clearPromptTimer();
+        clearOpenTimeoutTimer();
+        clearIceDisconnectTimer();
         state.conn = null;
         state.connRole = '';
         state.approved = false;
         state.requestPrompted = false;
+        state.pendingDecision = '';
         state.activePeerId = '';
         state.historyLoadPromise = null;
         state.incomingTransfers.clear();
         el.messageInput.placeholder = DEFAULT_MESSAGE_PLACEHOLDER;
+        hidePendingBar();
         hideTransferProgress();
       }
 
@@ -1877,10 +2077,13 @@
       function finalizeConnection(conn) {
         if (!conn || state.conn !== conn || state.approved) return;
         clearPromptTimer();
+        clearOpenTimeoutTimer();
         state.approved = true;
+        state.pendingDecision = '';
         state.activePeerId = conn.peer;
         el.messageInput.placeholder = DEFAULT_MESSAGE_PLACEHOLDER;
         el.peerIdInput.value = conn.peer;
+        hidePendingBar();
         setStatus('connected');
 
         const loadPromise = loadHistoryForPeer(conn.peer, conn).finally(() => {
@@ -1889,16 +2092,20 @@
           }
         });
         state.historyLoadPromise = loadPromise;
-        el.messageInput.focus();
+        if (!isCoarsePointer()) {
+          el.messageInput.focus();
+        }
       }
 
       function acceptIncomingConnection() {
         const conn = state.conn;
         if (!conn || state.connRole !== 'incoming' || state.approved) return;
         if (!conn.open) {
-          logSystem(`// error: koneksi dari ${conn.peer} belum siap atau sudah terputus.`, 'error');
-          cleanupConnection();
-          setStatus('offline');
+          if (state.pendingDecision !== 'accept') {
+            state.pendingDecision = 'accept';
+            showPendingBar(`// disetujui — menunggu jalur P2P dengan ${conn.peer} terbuka...`, false);
+            logSystem(`// balasan "yes" diterima. menunggu jalur P2P dengan ${conn.peer} terbuka...`, 'info');
+          }
           return;
         }
         try {
@@ -1959,9 +2166,75 @@
 
       function bindConnection(conn) {
         state.conn = conn;
+        let openHandled = false;
+        let watchedPc = null;
 
-        conn.on('open', () => {
+        function handleFatalTransportClose(reason) {
           if (state.conn !== conn) return;
+          const closedPeer = conn.peer;
+          const wasApproved = state.approved;
+          const prevRole = state.connRole;
+          resetConnectionState();
+          setStatus('disconnected');
+          closeConnDeferred(conn, 0);
+          if (reason === 'ice-failed') {
+            if (wasApproved) {
+              logSystem(`// koneksi dengan ${closedPeer} terputus (jaringan/ICE gagal).`, 'error');
+            } else {
+              logSystem(`// error: gagal membuka jalur P2P dengan ${closedPeer} (jaringan/NAT memblokir). coba connect lagi.`, 'error');
+            }
+          } else if (wasApproved) {
+            logSystem(`// koneksi dengan ${closedPeer} terputus.`, 'error');
+          } else if (prevRole === 'outgoing') {
+            logSystem(`// koneksi dengan ${closedPeer} ditutup sebelum disetujui.`, 'error');
+          } else {
+            logSystem(`// permintaan koneksi dari ${closedPeer} berakhir.`, 'info');
+          }
+        }
+
+        function attachPeerConnectionWatchers() {
+          const pc = conn.peerConnection;
+          if (!pc || pc === watchedPc || typeof pc.addEventListener !== 'function') return;
+          watchedPc = pc;
+
+          const onStateChange = () => {
+            if (state.conn !== conn) return;
+            const ice = pc.iceConnectionState;
+            const cs = pc.connectionState;
+
+            if (ice === 'connected' || ice === 'completed' || cs === 'connected') {
+              clearIceDisconnectTimer();
+              return;
+            }
+            if (ice === 'failed' || ice === 'closed' || cs === 'failed' || cs === 'closed') {
+              handleFatalTransportClose('ice-failed');
+              return;
+            }
+            if (ice === 'disconnected' || cs === 'disconnected') {
+              if (!state.iceDisconnectTimer) {
+                state.iceDisconnectTimer = setTimeout(() => {
+                  state.iceDisconnectTimer = null;
+                  if (state.conn !== conn) return;
+                  const curIce = pc.iceConnectionState;
+                  const curCs = pc.connectionState;
+                  if (curIce === 'disconnected' || curIce === 'failed' || curIce === 'closed'
+                    || curCs === 'disconnected' || curCs === 'failed' || curCs === 'closed') {
+                    handleFatalTransportClose('ice-failed');
+                  }
+                }, ICE_DISCONNECT_GRACE_MS);
+              }
+            }
+          };
+
+          pc.addEventListener('iceconnectionstatechange', onStateChange);
+          pc.addEventListener('connectionstatechange', onStateChange);
+        }
+
+        function handleConnOpen() {
+          if (state.conn !== conn || openHandled) return;
+          openHandled = true;
+          clearOpenTimeoutTimer();
+          attachPeerConnectionWatchers();
 
           if (state.connRole === 'outgoing') {
             setStatus('connecting', 'waiting');
@@ -1982,16 +2255,30 @@
             }
           } else if (state.connRole === 'incoming') {
             setStatus('connecting', 'pending');
-            if (!state.requestPrompted) {
-              clearPromptTimer();
-              state.promptTimer = setTimeout(() => {
-                if (state.conn === conn && state.connRole === 'incoming' && !state.approved) {
-                  promptIncomingRequest(conn.peer);
-                }
-              }, 600);
+            if (state.pendingDecision === 'accept') {
+              acceptIncomingConnection();
+              return;
             }
+            promptIncomingRequest(conn.peer, true);
           }
-        });
+        }
+
+        attachPeerConnectionWatchers();
+
+        if (!conn.open) {
+          clearOpenTimeoutTimer();
+          state.openTimeoutTimer = setTimeout(() => {
+            state.openTimeoutTimer = null;
+            if (state.conn !== conn || conn.open) return;
+            const targetPeer = conn.peer;
+            resetConnectionState();
+            setStatus('offline');
+            closeConnDeferred(conn, 0);
+            logSystem(`// error: koneksi P2P ke ${targetPeer} timeout (jalur WebRTC gagal terbuka). coba connect ulang.`, 'error');
+          }, OPEN_TIMEOUT_MS);
+        }
+
+        conn.on('open', handleConnOpen);
 
         conn.on('data', (payload) => {
           handleIncomingData(payload, conn).catch((err) => {
@@ -2001,19 +2288,7 @@
         });
 
         conn.on('close', () => {
-          if (state.conn !== conn) return;
-          const closedPeer = conn.peer;
-          const wasApproved = state.approved;
-          const prevRole = state.connRole;
-          resetConnectionState();
-          setStatus('disconnected');
-          if (wasApproved) {
-            logSystem(`// koneksi dengan ${closedPeer} terputus.`, 'error');
-          } else if (prevRole === 'outgoing') {
-            logSystem(`// koneksi dengan ${closedPeer} ditutup sebelum disetujui.`, 'error');
-          } else {
-            logSystem(`// permintaan koneksi dari ${closedPeer} berakhir.`, 'info');
-          }
+          handleFatalTransportClose('close');
         });
 
         conn.on('error', (err) => {
@@ -2021,6 +2296,10 @@
           logSystem(`// error koneksi P2P: ${err && err.message ? err.message : 'tidak diketahui'}`, 'error');
           hideTransferProgress();
         });
+
+        if (conn.open) {
+          handleConnOpen();
+        }
       }
 
       function cleanupConnection() {
@@ -2064,6 +2343,12 @@
           return;
         }
 
+        if (state.peer.disconnected) {
+          tryReconnectSignalingNow();
+          logSystem('// peringatan: signaling server sedang terputus, menyambung ulang... coba connect lagi sebentar.', 'error');
+          return;
+        }
+
         const targetId = el.peerIdInput.value.trim();
         if (!targetId) {
           logSystem('// error: masukkan ID teman terlebih dahulu.', 'error');
@@ -2082,6 +2367,7 @@
         state.connRole = 'outgoing';
         state.approved = false;
         state.requestPrompted = false;
+        state.pendingDecision = '';
         state.activePeerId = '';
         setStatus('connecting', 'connecting');
         logSystem(`// mencoba terhubung ke ${targetId}...`, 'info');
@@ -2109,7 +2395,10 @@
         switch (payload.type) {
           case 'connect-request': {
             if (conn !== state.conn || state.connRole !== 'incoming' || state.approved) return;
-            promptIncomingRequest(peerId);
+            promptIncomingRequest(peerId, Boolean(conn.open));
+            if (state.pendingDecision === 'accept' && conn.open) {
+              acceptIncomingConnection();
+            }
             return;
           }
 
@@ -2517,6 +2806,8 @@
       function bindEvents() {
         el.copyIdBtn.addEventListener('click', copyMyId);
         el.connectBtn.addEventListener('click', connectToPeer);
+        el.pendingYesBtn.addEventListener('click', acceptIncomingConnection);
+        el.pendingNoBtn.addEventListener('click', rejectIncomingConnection);
 
         el.peerIdInput.addEventListener('keydown', (e) => {
           if (e.key === 'Enter') {
@@ -2592,9 +2883,37 @@
           }
         });
 
+        // Sambungkan ulang signaling & bersihkan koneksi mati saat tab mobile kembali aktif / online
+        const onResumeOrOnline = () => {
+          tryReconnectSignalingNow();
+          if (state.conn && state.conn.peerConnection) {
+            const pc = state.conn.peerConnection;
+            if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed'
+              || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+              const prevPeer = state.conn.peer;
+              const wasApproved = state.approved;
+              resetConnectionState();
+              setStatus('disconnected');
+              logSystem(
+                wasApproved
+                  ? `// koneksi dengan ${prevPeer} terputus saat tab tidak aktif.`
+                  : `// permintaan koneksi dengan ${prevPeer} berakhir saat tab tidak aktif.`,
+                'error'
+              );
+            }
+          }
+        };
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') onResumeOrOnline();
+        });
+        window.addEventListener('online', onResumeOrOnline);
+
         // Bersihkan Object URL & kunci ID saat tab ditutup
         window.addEventListener('beforeunload', () => {
           clearPromptTimer();
+          clearOpenTimeoutTimer();
+          clearIceDisconnectTimer();
+          clearPeerReconnectTimer();
           revokeAllObjectUrls();
           if (state.conn) {
             try { state.conn.close(); } catch (_) {}
