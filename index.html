@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>AdaDeh — P2P Terminal Chat</title>
-  <meta name="description" content="AdaDeh: aplikasi chat Peer-to-Peer (P2P) bergaya terminal retro dengan penyimpanan lokal IndexedDB tanpa backend." />
+  <title>AdaDeh — Supabase Terminal Chat</title>
+  <meta name="description" content="AdaDeh: aplikasi chat bergaya terminal retro berbasis Supabase Realtime dan cache lokal IndexedDB." />
   <meta name="theme-color" content="#0c0c0c" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
-  <!-- PeerJS CDN (P2P WebRTC DataChannel) -->
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js" defer></script>
+  <!-- Supabase JS Client v2 CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" defer></script>
 
   <style>
     /* ==================== CSS: RETRO TERMINAL THEME ==================== */
@@ -235,6 +235,29 @@
       50% { opacity: 0.25; }
     }
 
+    .room-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 4px 14px;
+      background-color: #0b1010;
+      border-bottom: 1px solid var(--border);
+      font-size: 11.5px;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .room-bar[hidden] {
+      display: none;
+    }
+
+    .room-bar code {
+      color: var(--cyan);
+      font-family: var(--font-mono);
+      user-select: all;
+    }
+
     /* ==================== BUTTONS & INPUTS ==================== */
     button,
     input,
@@ -276,26 +299,6 @@
     }
     .term-btn-cyan:hover:not(:disabled) {
       border-color: var(--cyan);
-    }
-
-    .term-btn-accept {
-      background: #102420;
-      border-color: #25574d;
-      color: var(--teal);
-      font-weight: 500;
-    }
-    .term-btn-accept:hover:not(:disabled) {
-      background: #17352f;
-      border-color: var(--teal);
-    }
-
-    .term-btn.is-reject {
-      color: var(--red);
-      border-color: #3a1f1f;
-    }
-    .term-btn.is-reject:hover:not(:disabled) {
-      background: #1c1010;
-      border-color: var(--red);
     }
 
     .term-btn-danger {
@@ -356,7 +359,7 @@
     }
 
     .chat-area.drag-over::after {
-      content: "// lepas file foto atau video untuk mengirim";
+      content: "// lepas file foto atau video untuk mengunggah";
       position: fixed;
       inset: 16px;
       display: flex;
@@ -508,7 +511,7 @@
       text-decoration: underline;
     }
 
-    /* Progress bar for chunked media transfer */
+    /* Progress bar for media compress & upload */
     .transfer-bar {
       display: none;
       align-items: center;
@@ -544,7 +547,7 @@
       height: 100%;
       width: 0%;
       background: var(--teal);
-      transition: width 0.08s linear;
+      transition: width 0.12s linear;
     }
 
     /* ==================== FOOTER INPUT BAR ==================== */
@@ -734,6 +737,12 @@
         max-width: 100%;
       }
 
+      .room-bar {
+        padding: 4px 10px;
+        flex-wrap: wrap;
+        gap: 4px 10px;
+      }
+
       .term-input,
       .chat-input {
         font-size: 16px; /* Prevents iOS auto-zoom on focus */
@@ -783,17 +792,17 @@
         <span class="storage-usage" id="storageUsage" aria-live="polite">
           storage: <strong id="storageValue">0.0 KB</strong>
         </span>
-        <button type="button" class="term-btn-link" id="clearStorageBtn" title="Hapus semua riwayat chat &amp; media di IndexedDB">
+        <button type="button" class="term-btn-link" id="clearStorageBtn" title="Hapus semua cache riwayat &amp; media di IndexedDB lokal">
           [clear storage]
         </button>
       </div>
     </header>
 
     <!-- Connection bar -->
-    <section class="connection-bar" aria-label="Pengaturan koneksi Peer-to-Peer">
+    <section class="connection-bar" aria-label="Pengaturan room Supabase Realtime">
       <div class="conn-group conn-group-id">
         <span class="conn-label">id:</span>
-        <code class="my-id-value" id="myPeerId">generating...</code>
+        <code class="my-id-value" id="myPeerId">loading...</code>
         <button type="button" class="term-btn" id="copyIdBtn" disabled>copy</button>
       </div>
 
@@ -802,13 +811,12 @@
           type="text"
           class="term-input"
           id="peerIdInput"
-          placeholder="id teman (contoh: term-a7b3c)"
+          placeholder="id teman (contoh: term-x9k2a)"
           autocomplete="off"
           autocapitalize="none"
           spellcheck="false"
-          aria-label="ID teman untuk dihubungkan"
+          aria-label="ID teman untuk membuat room chat"
         />
-        <button type="button" class="term-btn term-btn-accept" id="acceptBtn" hidden>accept</button>
         <button type="button" class="term-btn term-btn-cyan" id="connectBtn">connect</button>
       </div>
 
@@ -820,12 +828,18 @@
       </div>
     </section>
 
+    <!-- Indikator room aktif -->
+    <div class="room-bar" id="roomBar" hidden>
+      <span>room: <code id="roomIdLabel">-</code></span>
+      <span id="roomPeerLabel">peer: -</span>
+    </div>
+
     <!-- Area chat (scrollable) -->
     <main class="chat-area" id="chatArea" role="log" aria-live="polite" aria-label="Log pesan chat"></main>
 
-    <!-- Indikator progress transfer media (muncul saat mengirim/menerima file) -->
+    <!-- Indikator progress kompresi & upload media -->
     <div class="transfer-bar" id="transferBar" aria-live="polite">
-      <span class="transfer-text" id="transferText">// transfer...</span>
+      <span class="transfer-text" id="transferText">// memproses media...</span>
       <div class="transfer-track">
         <div class="transfer-fill" id="transferFill"></div>
       </div>
@@ -840,7 +854,7 @@
         accept="image/*,video/*"
         aria-label="Pilih foto atau video"
       />
-      <button type="button" class="term-btn footer-btn" id="mediaBtn" title="Kirim foto atau video (maks 25 MB, foto dikompresi 22% &amp; maks 1280px)">
+      <button type="button" class="term-btn footer-btn" id="mediaBtn" title="Kirim foto (auto-compress maks 1280px, JPEG 0.78) atau video (maks 15 MB)">
         [+ media]
       </button>
 
@@ -865,11 +879,11 @@
     <div class="modal-box">
       <h2 class="modal-title" id="confirmTitle">// konfirmasi: clear storage</h2>
       <p class="modal-desc" id="confirmDesc">
-        Hapus permanen seluruh riwayat chat teks dan file media (foto/video) dari IndexedDB browser ini? Tindakan ini tidak dapat dibatalkan.
+        Hapus permanen seluruh cache chat teks dan file media dari IndexedDB lokal browser ini? Data di server Supabase tidak terhapus.
       </p>
       <div class="modal-actions">
         <button type="button" class="term-btn" id="cancelClearBtn">batal</button>
-        <button type="button" class="term-btn term-btn-danger" id="confirmClearBtn">hapus semua</button>
+        <button type="button" class="term-btn term-btn-danger" id="confirmClearBtn">hapus lokal</button>
       </div>
     </div>
   </div>
@@ -884,51 +898,37 @@
     (() => {
       'use strict';
 
-      // ==================== CONFIG & STATE ====================
+      // ==================== CONFIG & SUPABASE ====================
       const APP_NAME = 'AdaDeh';
+      const SUPABASE_URL = 'https://wndjhhkkaytrwknabets.supabase.co';
+      const SUPABASE_KEY = 'sb_publishable_QJOfG77Nsrc36djz99P3aw_wCVgtvaq';
+      const MESSAGES_TABLE = 'messages';
+      const STORAGE_BUCKET = 'chat-media';
+
       const DB_NAME = 'AdaDehDB';
-      const DB_VERSION = 2;
+      const DB_VERSION = 3;
       const STORE_NAME = 'messages';
-      const SESSION_ID_KEY = 'adadeh_session_peer_id';
-      const PRIMARY_ID_KEY = 'adadeh_primary_peer_id';
-      const DEFAULT_MESSAGE_PLACEHOLDER = 'ketik pesan atau /help...';
-      const PENDING_REPLY_PLACEHOLDER = 'balas yes atau klik accept (no/reject untuk tolak)...';
+      const MY_ID_STORAGE_KEY = 'adadeh_my_id';
 
-      const MAX_MEDIA_BYTES = 25 * 1024 * 1024; // 25 MB batas aman per file media
-      const CHUNK_SIZE = 64 * 1024;             // 64 KB per chunk WebRTC DataChannel
-      const MAX_IMAGE_DIM = 1280;               // Batas lebar/tinggi maksimal foto (px)
-      const IMAGE_COMPRESS_RATIO = 0.22;        // Kompresi 22% (pengurangan kualitas 22%)
-      const IMAGE_COMPRESS_QUALITY = 1 - IMAGE_COMPRESS_RATIO; // 0.78
-      const MAX_ID_RETRIES = 4;
-
-      const PEER_CONFIG = {
-        debug: 0,
-        config: {
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' }
-          ]
-        }
-      };
+      const HISTORY_LIMIT = 50;
+      const MAX_IMAGE_DIM = 1280;                // Resize proporsional maks 1280px
+      const IMAGE_JPEG_QUALITY = 0.78;           // Kompresi gambar ke JPEG kualitas 0.78
+      const MAX_VIDEO_BYTES = 15 * 1024 * 1024;  // Batas video maksimal 15 MB
+      const MAX_OTHER_MEDIA_BYTES = 15 * 1024 * 1024; // Batas GIF/SVG agar upload aman
 
       const state = {
+        supabase: null,
+        channel: null,
         db: null,
-        peer: null,
-        conn: null,
         myId: '',
-        isPrimaryId: false,
-        idRetries: 0,
-        status: 'offline',          // offline | connecting | connected | disconnected
-        connRole: '',               // '' | 'outgoing' | 'incoming'
-        approved: false,            // true hanya setelah peer tujuan membalas "yes"
-        requestPrompted: false,     // cegah prompt permintaan koneksi ganda
-        activePeerId: '',           // peerId sesi aktif yang sudah disetujui
-        historyLoadPromise: null,
-        promptTimer: null,
-        heldLockRelease: null,
+        peerId: '',
+        roomId: '',
+        roomToken: 0,
+        status: 'offline', // offline | connecting | connected | disconnected
+        renderedKeys: new Set(),
+        cachingKeys: new Set(),
         activeObjectUrls: new Set(),
-        incomingTransfers: new Map(),
-        isSendingMedia: false,
+        isUploadingMedia: false,
         totalBytes: 0,
         textEncoder: new TextEncoder()
       };
@@ -940,10 +940,12 @@
         myPeerId: document.getElementById('myPeerId'),
         copyIdBtn: document.getElementById('copyIdBtn'),
         peerIdInput: document.getElementById('peerIdInput'),
-        acceptBtn: document.getElementById('acceptBtn'),
         connectBtn: document.getElementById('connectBtn'),
         statusBadge: document.getElementById('statusBadge'),
         statusText: document.getElementById('statusText'),
+        roomBar: document.getElementById('roomBar'),
+        roomIdLabel: document.getElementById('roomIdLabel'),
+        roomPeerLabel: document.getElementById('roomPeerLabel'),
         chatArea: document.getElementById('chatArea'),
         transferBar: document.getElementById('transferBar'),
         transferText: document.getElementById('transferText'),
@@ -980,79 +982,37 @@
         return `term-${suffix}`;
       }
 
-      function isValidPeerId(id) {
+      function isValidUserId(id) {
         return typeof id === 'string' && /^[a-zA-Z0-9_-]{3,48}$/.test(id);
       }
 
-      function releasePeerIdLock() {
-        if (typeof state.heldLockRelease === 'function') {
-          state.heldLockRelease();
-          state.heldLockRelease = null;
-        }
-      }
-
-      function tryAcquireIdLock(id) {
-        if (!navigator.locks || typeof navigator.locks.request !== 'function') {
-          return Promise.resolve(true);
-        }
-        return new Promise((resolve) => {
-          navigator.locks.request(`adadeh-peer-id:${id}`, { ifAvailable: true }, (lock) => {
-            if (!lock) {
-              resolve(false);
-              return;
-            }
-            return new Promise((release) => {
-              state.heldLockRelease = release;
-              resolve(true);
-            });
-          }).catch(() => resolve(true));
-        });
-      }
-
-      // Gunakan ID stabil per tab (refresh tetap sama) & klaim ulang ID utama saat tab lama sudah ditutup
-      async function resolveInitialPeerId() {
-        let sessionId = '';
-        let primaryId = '';
-        try { sessionId = sessionStorage.getItem(SESSION_ID_KEY) || ''; } catch (_) {}
-        try { primaryId = localStorage.getItem(PRIMARY_ID_KEY) || ''; } catch (_) {}
-
-        const candidates = [];
-        if (isValidPeerId(sessionId)) {
-          candidates.push({ id: sessionId, isPrimary: !primaryId || sessionId === primaryId });
-        }
-        if (isValidPeerId(primaryId) && primaryId !== sessionId) {
-          candidates.push({ id: primaryId, isPrimary: true });
-        }
-
-        for (const cand of candidates) {
-          const acquired = await tryAcquireIdLock(cand.id);
-          if (acquired) {
-            return cand;
+      function getOrCreateMyId() {
+        try {
+          const saved = localStorage.getItem(MY_ID_STORAGE_KEY);
+          if (isValidUserId(saved)) {
+            return saved;
           }
+        } catch (_) {
+          // abaikan jika localStorage tidak tersedia
         }
-
-        const newId = generateShortId();
-        await tryAcquireIdLock(newId);
-        return { id: newId, isPrimary: !primaryId };
+        const created = generateShortId();
+        try {
+          localStorage.setItem(MY_ID_STORAGE_KEY, created);
+        } catch (_) {
+          // abaikan jika localStorage diblokir
+        }
+        return created;
       }
 
-      function doesRecordBelongToConversation(record, peerId, ownerId) {
-        if (!record || record.peerId !== peerId) return false;
-        if (!record.ownerId) return true; // kompatibilitas pesan lama sebelum ada ownerId
-        return !ownerId || record.ownerId === ownerId;
+      function buildRoomId(idA, idB) {
+        return [idA, idB].sort().join('_');
       }
 
-      function doesRecordBelongToOwner(record, ownerId) {
-        if (!record) return false;
-        if (!record.ownerId) return true;
-        return !ownerId || record.ownerId === ownerId;
-      }
-
-      function generateMessageUid() {
+      function generateShortUid() {
         if (window.crypto && window.crypto.randomUUID) {
-          return window.crypto.randomUUID();
+          return window.crypto.randomUUID().slice(0, 8);
         }
-        return `msg-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+        return Math.random().toString(36).slice(2, 10);
       }
 
       function formatBytes(bytes) {
@@ -1063,189 +1023,101 @@
         return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
       }
 
-      function formatTime(ts) {
-        const d = new Date(ts || Date.now());
+      function formatSizeCompact(bytes) {
+        if (!bytes || bytes <= 0) return '0 KB';
+        if (bytes < 1024 * 1024) {
+          return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+        }
+        return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+      }
+
+      function formatTime(value) {
+        const ts = typeof value === 'number' ? value : (Date.parse(value) || Date.now());
+        const d = new Date(ts);
         const hh = String(d.getHours()).padStart(2, '0');
         const mm = String(d.getMinutes()).padStart(2, '0');
         return `${hh}:${mm}`;
       }
 
-      function sanitizeFilename(name) {
-        const raw = typeof name === 'string' && name.trim() ? name.trim() : 'media';
-        return raw.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 120);
+      function parseTimestamp(value) {
+        if (typeof value === 'number' && Number.isFinite(value)) return value;
+        const parsed = Date.parse(value);
+        return Number.isFinite(parsed) ? parsed : Date.now();
       }
 
-      function calcRecordBytes(record) {
-        if (!record) return 0;
-        if (record.type === 'media') {
-          if (record.blob instanceof Blob) return record.blob.size;
-          return Number(record.size) || 0;
+      function sanitizeFilename(name) {
+        const raw = typeof name === 'string' && name.trim() ? name.trim() : 'media';
+        return raw.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/_{2,}/g, '_').slice(0, 100) || 'media';
+      }
+
+      function replaceFileExt(filename, ext) {
+        const stripped = filename.replace(/\.[^.]+$/, '');
+        return `${stripped || 'image'}${ext}`;
+      }
+
+      function deriveFilenameFromUrl(url, mime) {
+        if (typeof url === 'string' && url) {
+          try {
+            const parsed = new URL(url);
+            const rawBase = decodeURIComponent(parsed.pathname.split('/').pop() || '');
+            // Hilangkan prefix "<timestamp>-<uid>-" jika ada
+            const cleaned = rawBase.replace(/^\d{10,}-[a-zA-Z0-9]{6,}-/, '');
+            if (cleaned) return sanitizeFilename(cleaned);
+          } catch (_) {
+            // abaikan
+          }
         }
-        return state.textEncoder.encode(record.text || '').length;
+        if (mime && mime.startsWith('video/')) return 'video.mp4';
+        if (mime === 'image/gif') return 'image.gif';
+        if (mime === 'image/png') return 'image.png';
+        if (mime === 'image/webp') return 'image.webp';
+        return 'image.jpg';
+      }
+
+      function isSafeUrl(url) {
+        if (typeof url !== 'string' || !url) return false;
+        if (url.startsWith('blob:')) return true;
+        try {
+          const parsed = new URL(url);
+          return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+        } catch (_) {
+          return false;
+        }
       }
 
       function isSupportedMediaMime(mime) {
         return typeof mime === 'string' && (mime.startsWith('image/') || mime.startsWith('video/'));
       }
 
-      function isCompressibleImageMime(mime) {
-        return typeof mime === 'string'
-          && mime.startsWith('image/')
-          && mime !== 'image/gif'
-          && mime !== 'image/svg+xml';
+      function isCompressibleImage(file) {
+        const mime = (file.type || '').toLowerCase();
+        return mime.startsWith('image/') && mime !== 'image/gif' && mime !== 'image/svg+xml';
       }
 
-      function calcResizedDimensions(width, height, maxDim = MAX_IMAGE_DIM) {
-        if (!width || !height || width <= 0 || height <= 0) {
-          return { width: 0, height: 0, resized: false };
+      function getMessageKey(row) {
+        if (!row) return '';
+        if (row.id !== undefined && row.id !== null && String(row.id) !== '') {
+          return String(row.id);
         }
-        if (width <= maxDim && height <= maxDim) {
-          return { width, height, resized: false };
+        if (row.remote_id !== undefined && row.remote_id !== null && String(row.remote_id) !== '') {
+          return String(row.remote_id);
         }
-        const scale = Math.min(maxDim / width, maxDim / height);
-        return {
-          width: Math.max(1, Math.round(width * scale)),
-          height: Math.max(1, Math.round(height * scale)),
-          resized: true
-        };
+        const room = row.room_id || '';
+        const sender = row.sender_id || '';
+        const type = row.type || 'text';
+        const content = row.content || row.text || '';
+        const created = row.created_at || row.timestamp || '';
+        return `${room}|${sender}|${type}|${created}|${content}`;
       }
 
-      function replaceFileExt(filename, newMime) {
-        const extMap = {
-          'image/jpeg': '.jpg',
-          'image/webp': '.webp',
-          'image/png': '.png'
-        };
-        const ext = extMap[newMime];
-        if (!ext) return filename;
-        const stripped = filename.replace(/\.[^.]+$/, '');
-        return `${stripped || 'image'}${ext}`;
-      }
-
-      async function loadImageDrawable(file) {
-        if (typeof createImageBitmap === 'function') {
-          try {
-            const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
-            return {
-              drawable: bitmap,
-              width: bitmap.width,
-              height: bitmap.height,
-              cleanup: () => {
-                try { bitmap.close(); } catch (_) {}
-              }
-            };
-          } catch (_) {
-            // fallback ke HTMLImageElement jika createImageBitmap gagal
-          }
+      function calcRecordBytes(record) {
+        if (!record) return 0;
+        if (record.type === 'media') {
+          if (record.blob instanceof Blob) return record.blob.size;
+          return 0;
         }
-
-        return new Promise((resolve, reject) => {
-          const objectUrl = URL.createObjectURL(file);
-          const img = new Image();
-          img.onload = () => {
-            resolve({
-              drawable: img,
-              width: img.naturalWidth || img.width,
-              height: img.naturalHeight || img.height,
-              cleanup: () => {
-                try { URL.revokeObjectURL(objectUrl); } catch (_) {}
-              }
-            });
-          };
-          img.onerror = () => {
-            try { URL.revokeObjectURL(objectUrl); } catch (_) {}
-            reject(new Error('gagal mendekode file gambar.'));
-          };
-          img.src = objectUrl;
-        });
-      }
-
-      function canvasToBlobAsync(canvas, mime, quality) {
-        return new Promise((resolve) => {
-          canvas.toBlob((blob) => resolve(blob), mime, quality);
-        });
-      }
-
-      async function compressAndResizeImage(file) {
-        const img = await loadImageDrawable(file);
-        try {
-          const dims = calcResizedDimensions(img.width, img.height, MAX_IMAGE_DIM);
-          if (!dims.width || !dims.height) {
-            throw new Error('dimensi gambar tidak valid.');
-          }
-
-          const canvas = document.createElement('canvas');
-          canvas.width = dims.width;
-          canvas.height = dims.height;
-
-          const ctx = canvas.getContext('2d');
-          if (!ctx) {
-            throw new Error('canvas 2D tidak tersedia.');
-          }
-
-          ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = 'high';
-
-          const sourceMime = (file.type || '').toLowerCase();
-          const preferredMime = (sourceMime === 'image/jpeg' || sourceMime === 'image/jpg')
-            ? 'image/jpeg'
-            : 'image/webp';
-
-          if (preferredMime === 'image/jpeg') {
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, dims.width, dims.height);
-          }
-          ctx.drawImage(img.drawable, 0, 0, dims.width, dims.height);
-
-          let outMime = preferredMime;
-          let outBlob = await canvasToBlobAsync(canvas, outMime, IMAGE_COMPRESS_QUALITY);
-
-          // Fallback ke JPEG jika browser tidak mendukung encoding WebP (mis. menghasilkan image/png tanpa kompresi lossy)
-          if (!outBlob || (outMime === 'image/webp' && outBlob.type !== 'image/webp')) {
-            outMime = 'image/jpeg';
-            ctx.fillStyle = '#ffffff';
-            ctx.fillRect(0, 0, dims.width, dims.height);
-            ctx.drawImage(img.drawable, 0, 0, dims.width, dims.height);
-            outBlob = await canvasToBlobAsync(canvas, outMime, IMAGE_COMPRESS_QUALITY);
-          }
-
-          if (!outBlob || outBlob.size <= 0) {
-            throw new Error('gagal mengompresi gambar.');
-          }
-
-          // Jika tidak di-resize dan hasil kompresi lebih besar dari file asli, pertahankan file asli
-          if (!dims.resized && outBlob.size >= file.size) {
-            return {
-              blob: file,
-              mime: file.type,
-              name: sanitizeFilename(file.name),
-              origWidth: img.width,
-              origHeight: img.height,
-              width: img.width,
-              height: img.height,
-              resized: false,
-              compressed: false
-            };
-          }
-
-          const finalMime = outBlob.type || outMime;
-          const origName = sanitizeFilename(file.name);
-          const finalName = finalMime === sourceMime ? origName : replaceFileExt(origName, finalMime);
-
-          return {
-            blob: outBlob,
-            mime: finalMime,
-            name: finalName,
-            origWidth: img.width,
-            origHeight: img.height,
-            width: dims.width,
-            height: dims.height,
-            resized: dims.resized,
-            compressed: true
-          };
-        } finally {
-          img.cleanup();
-        }
+        const text = typeof record.content === 'string' ? record.content : (record.text || '');
+        return state.textEncoder.encode(text).length;
       }
 
       function trackObjectUrl(blob) {
@@ -1265,21 +1137,115 @@
         state.activeObjectUrls.clear();
       }
 
-      // Konversi chunk WebRTC menjadi Uint8Array secara aman lintas browser
-      async function normalizeBinaryChunk(chunk) {
-        if (chunk instanceof Uint8Array) return chunk;
-        if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
-        if (ArrayBuffer.isView(chunk)) {
-          return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      // ==================== IMAGE RESIZE & COMPRESS (CANVAS JPEG 0.78) ====================
+      function calcResizedDimensions(width, height, maxDim = MAX_IMAGE_DIM) {
+        if (!width || !height || width <= 0 || height <= 0) {
+          return { width: 0, height: 0, resized: false };
         }
-        if (chunk instanceof Blob) {
-          const buf = await chunk.arrayBuffer();
-          return new Uint8Array(buf);
+        if (width <= maxDim && height <= maxDim) {
+          return { width, height, resized: false };
         }
-        throw new Error('Format chunk media tidak valid.');
+        const scale = Math.min(maxDim / width, maxDim / height);
+        return {
+          width: Math.max(1, Math.round(width * scale)),
+          height: Math.max(1, Math.round(height * scale)),
+          resized: true
+        };
       }
 
-      // ==================== INDEXEDDB ====================
+      async function loadImageDrawable(file) {
+        if (typeof createImageBitmap === 'function') {
+          try {
+            const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+            return {
+              drawable: bitmap,
+              width: bitmap.width,
+              height: bitmap.height,
+              cleanup: () => {
+                try { bitmap.close(); } catch (_) {}
+              }
+            };
+          } catch (_) {
+            // fallback ke HTMLImageElement
+          }
+        }
+
+        return new Promise((resolve, reject) => {
+          const objectUrl = URL.createObjectURL(file);
+          const img = new Image();
+          img.onload = () => {
+            resolve({
+              drawable: img,
+              width: img.naturalWidth || img.width,
+              height: img.naturalHeight || img.height,
+              cleanup: () => {
+                try { URL.revokeObjectURL(objectUrl); } catch (_) {}
+              }
+            });
+          };
+          img.onerror = () => {
+            try { URL.revokeObjectURL(objectUrl); } catch (_) {}
+            reject(new Error('gagal membaca file gambar.'));
+          };
+          img.src = objectUrl;
+        });
+      }
+
+      function canvasToBlobAsync(canvas, mime, quality) {
+        return new Promise((resolve) => {
+          canvas.toBlob((blob) => resolve(blob), mime, quality);
+        });
+      }
+
+      async function compressImageToJpeg(file) {
+        const img = await loadImageDrawable(file);
+        try {
+          const dims = calcResizedDimensions(img.width, img.height, MAX_IMAGE_DIM);
+          if (!dims.width || !dims.height) {
+            throw new Error('dimensi gambar tidak valid.');
+          }
+
+          const canvas = document.createElement('canvas');
+          canvas.width = dims.width;
+          canvas.height = dims.height;
+
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            throw new Error('canvas 2D tidak tersedia di browser ini.');
+          }
+
+          // Isi latar putih agar PNG transparan tidak berubah menjadi hitam di JPEG
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, dims.width, dims.height);
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(img.drawable, 0, 0, dims.width, dims.height);
+
+          const blob = await canvasToBlobAsync(canvas, 'image/jpeg', IMAGE_JPEG_QUALITY);
+          if (!blob || blob.size <= 0) {
+            throw new Error('gagal mengompresi gambar ke JPEG.');
+          }
+
+          const safeOrig = sanitizeFilename(file.name);
+          const outName = replaceFileExt(safeOrig, '.jpg');
+
+          return {
+            blob,
+            mime: 'image/jpeg',
+            name: outName,
+            origSize: file.size,
+            origWidth: img.width,
+            origHeight: img.height,
+            width: dims.width,
+            height: dims.height,
+            resized: dims.resized
+          };
+        } finally {
+          img.cleanup();
+        }
+      }
+
+      // ==================== INDEXEDDB (LOCAL CACHE) ====================
       function openDatabase() {
         return new Promise((resolve, reject) => {
           if (!('indexedDB' in window)) {
@@ -1303,8 +1269,11 @@
             if (!store.indexNames.contains('timestamp')) {
               store.createIndex('timestamp', 'timestamp', { unique: false });
             }
-            if (!store.indexNames.contains('peerId')) {
-              store.createIndex('peerId', 'peerId', { unique: false });
+            if (!store.indexNames.contains('room_id')) {
+              store.createIndex('room_id', 'room_id', { unique: false });
+            }
+            if (!store.indexNames.contains('remote_id')) {
+              store.createIndex('remote_id', 'remote_id', { unique: false });
             }
           };
 
@@ -1317,22 +1286,7 @@
             resolve(db);
           };
           request.onerror = () => reject(request.error || new Error('Gagal membuka IndexedDB.'));
-          request.onblocked = () => reject(new Error('IndexedDB sedang diblokir oleh tab lain.'));
-        });
-      }
-
-      function dbSaveMessage(record) {
-        return new Promise((resolve, reject) => {
-          if (!state.db) {
-            reject(new Error('IndexedDB belum siap.'));
-            return;
-          }
-          const tx = state.db.transaction(STORE_NAME, 'readwrite');
-          const store = tx.objectStore(STORE_NAME);
-          const req = store.add(record);
-
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => reject(req.error || new Error('Gagal menyimpan pesan ke IndexedDB.'));
+          request.onblocked = () => reject(new Error('IndexedDB sedang diblokir oleh tab lain. Refresh tab lain.'));
         });
       }
 
@@ -1343,37 +1297,77 @@
             return;
           }
           const tx = state.db.transaction(STORE_NAME, 'readonly');
-          const store = tx.objectStore(STORE_NAME);
-          const req = store.getAll();
-
-          req.onsuccess = () => {
-            const rows = Array.isArray(req.result) ? req.result : [];
-            rows.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0) || (a.seq || 0) - (b.seq || 0));
-            resolve(rows);
-          };
-          req.onerror = () => reject(req.error || new Error('Gagal membaca riwayat dari IndexedDB.'));
+          const req = tx.objectStore(STORE_NAME).getAll();
+          req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+          req.onerror = () => reject(req.error || new Error('Gagal membaca IndexedDB.'));
         });
       }
 
-      function dbGetMessagesByPeer(peerId, ownerId) {
+      function dbGetMessagesByRoom(roomId) {
         return new Promise((resolve, reject) => {
-          if (!state.db || !peerId) {
+          if (!state.db || !roomId) {
             resolve([]);
             return;
           }
           const tx = state.db.transaction(STORE_NAME, 'readonly');
           const store = tx.objectStore(STORE_NAME);
-          const req = store.indexNames.contains('peerId')
-            ? store.index('peerId').getAll(peerId)
+          const req = store.indexNames.contains('room_id')
+            ? store.index('room_id').getAll(roomId)
             : store.getAll();
 
           req.onsuccess = () => {
             const rows = Array.isArray(req.result) ? req.result : [];
-            const filtered = rows.filter((rec) => doesRecordBelongToConversation(rec, peerId, ownerId));
+            const filtered = rows.filter((r) => r && r.room_id === roomId);
             filtered.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0) || (a.seq || 0) - (b.seq || 0));
             resolve(filtered);
           };
-          req.onerror = () => reject(req.error || new Error('Gagal membaca riwayat peer dari IndexedDB.'));
+          req.onerror = () => reject(req.error || new Error('Gagal membaca riwayat room lokal.'));
+        });
+      }
+
+      function dbFindByRemoteId(remoteId) {
+        return new Promise((resolve) => {
+          if (!state.db || !remoteId) {
+            resolve(null);
+            return;
+          }
+          const tx = state.db.transaction(STORE_NAME, 'readonly');
+          const store = tx.objectStore(STORE_NAME);
+          if (!store.indexNames.contains('remote_id')) {
+            resolve(null);
+            return;
+          }
+          const req = store.index('remote_id').get(String(remoteId));
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => resolve(null);
+        });
+      }
+
+      async function dbUpsertMessage(record) {
+        if (!state.db) return null;
+        const remoteId = record.remote_id ? String(record.remote_id) : '';
+        const existing = remoteId ? await dbFindByRemoteId(remoteId) : null;
+
+        return new Promise((resolve, reject) => {
+          const tx = state.db.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+
+          if (existing) {
+            const merged = {
+              ...existing,
+              ...record,
+              seq: existing.seq,
+              // Pertahankan blob lokal jika record baru tidak menyertakannya
+              blob: record.blob instanceof Blob ? record.blob : (existing.blob instanceof Blob ? existing.blob : undefined)
+            };
+            const req = store.put(merged);
+            req.onsuccess = () => resolve(merged);
+            req.onerror = () => reject(req.error || new Error('Gagal memperbarui cache IndexedDB.'));
+          } else {
+            const req = store.add(record);
+            req.onsuccess = () => resolve({ ...record, seq: req.result });
+            req.onerror = () => reject(req.error || new Error('Gagal menyimpan ke IndexedDB.'));
+          }
         });
       }
 
@@ -1384,15 +1378,12 @@
             return;
           }
           const tx = state.db.transaction(STORE_NAME, 'readwrite');
-          const store = tx.objectStore(STORE_NAME);
-          const req = store.clear();
-
+          const req = tx.objectStore(STORE_NAME).clear();
           req.onsuccess = () => resolve();
           req.onerror = () => reject(req.error || new Error('Gagal mengosongkan IndexedDB.'));
         });
       }
 
-      // Hitung ulang total ukuran data teks + Blob media langsung dari IndexedDB
       async function refreshStorageUsage() {
         try {
           const all = await dbGetAllMessages();
@@ -1403,12 +1394,12 @@
           state.totalBytes = total;
           el.storageValue.textContent = formatBytes(total);
         } catch (err) {
-          console.error('[IndexedDB] Gagal menghitung storage:', err);
+          console.error('[IndexedDB] Gagal menghitung storage usage:', err);
           el.storageValue.textContent = formatBytes(state.totalBytes);
         }
       }
 
-      // ==================== RENDER UI & STORAGE ====================
+      // ==================== RENDER UI & LOG ====================
       function scrollToBottom() {
         el.chatArea.scrollTop = el.chatArea.scrollHeight;
       }
@@ -1418,23 +1409,27 @@
         el.statusBadge.dataset.state = newStatus;
         el.statusText.textContent = customLabel || newStatus;
 
-        const showAccept = newStatus === 'connecting' && state.connRole === 'incoming' && !state.approved;
-        el.acceptBtn.hidden = !showAccept;
-        el.acceptBtn.disabled = !showAccept || !(state.conn && state.conn.open);
-        el.connectBtn.classList.toggle('is-reject', showAccept);
-
         if (newStatus === 'connected') {
           el.connectBtn.textContent = 'disconnect';
           el.connectBtn.disabled = false;
           el.peerIdInput.disabled = true;
+          el.roomBar.hidden = false;
+          el.roomIdLabel.textContent = state.roomId || '-';
+          el.roomPeerLabel.textContent = `peer: ${state.peerId || '-'}`;
         } else if (newStatus === 'connecting') {
-          el.connectBtn.textContent = state.connRole === 'incoming' ? 'reject' : 'cancel';
+          el.connectBtn.textContent = 'cancel';
           el.connectBtn.disabled = false;
           el.peerIdInput.disabled = true;
+          el.roomBar.hidden = !state.roomId;
+          el.roomIdLabel.textContent = state.roomId || '-';
+          el.roomPeerLabel.textContent = `peer: ${state.peerId || '-'}`;
         } else {
           el.connectBtn.textContent = 'connect';
           el.connectBtn.disabled = false;
           el.peerIdInput.disabled = false;
+          if (!state.roomId) {
+            el.roomBar.hidden = true;
+          }
         }
       }
 
@@ -1472,12 +1467,17 @@
           if (match.index > lastIndex) {
             container.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
           }
-          const link = document.createElement('a');
-          link.href = match[1];
-          link.textContent = match[1];
-          link.target = '_blank';
-          link.rel = 'noopener noreferrer';
-          container.appendChild(link);
+          const url = match[1];
+          if (isSafeUrl(url)) {
+            const link = document.createElement('a');
+            link.href = url;
+            link.textContent = url;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            container.appendChild(link);
+          } else {
+            container.appendChild(document.createTextNode(url));
+          }
           lastIndex = urlRegex.lastIndex;
         }
 
@@ -1486,109 +1486,10 @@
         }
       }
 
-      function renderMessage(record, shouldScroll = true) {
-        const isMe = record.sender === 'me';
-        const row = document.createElement('div');
-        row.className = `log-entry msg-line ${isMe ? 'sender-me' : 'sender-peer'}`;
-
-        const timeEl = document.createElement('span');
-        timeEl.className = 'msg-meta-time';
-        timeEl.textContent = formatTime(record.timestamp);
-
-        const promptEl = document.createElement('span');
-        promptEl.className = 'msg-prompt';
-        promptEl.textContent = isMe ? '[me]$' : '[peer]$';
-        if (record.peerId) {
-          promptEl.title = isMe ? `anda (${state.myId || 'local'})` : `peer (${record.peerId})`;
-        }
-
-        const bodyEl = document.createElement('div');
-        bodyEl.className = 'msg-body';
-
-        if (record.type === 'media' && record.blob instanceof Blob) {
-          const mediaWrap = document.createElement('div');
-          mediaWrap.className = 'media-block';
-
-          const objectUrl = trackObjectUrl(record.blob);
-          const safeName = sanitizeFilename(record.name);
-          const mime = record.mime || record.blob.type || '';
-
-          if (mime.startsWith('image/')) {
-            const img = document.createElement('img');
-            img.src = objectUrl;
-            img.alt = safeName;
-            img.className = 'media-frame';
-            img.loading = 'lazy';
-            img.addEventListener('click', () => openLightbox(objectUrl, safeName));
-            img.addEventListener('load', () => {
-              if (shouldScroll) scrollToBottom();
-            });
-            mediaWrap.appendChild(img);
-          } else if (mime.startsWith('video/')) {
-            const video = document.createElement('video');
-            video.src = objectUrl;
-            video.controls = true;
-            video.playsInline = true;
-            video.preload = 'metadata';
-            video.className = 'media-frame';
-            mediaWrap.appendChild(video);
-          } else {
-            const fallback = document.createElement('span');
-            fallback.className = 'log-system is-error';
-            fallback.textContent = `// format media tidak didukung: ${safeName}`;
-            mediaWrap.appendChild(fallback);
-          }
-
-          const caption = document.createElement('div');
-          caption.className = 'media-caption';
-
-          const meta = document.createElement('span');
-          meta.textContent = `[${safeName} · ${formatBytes(record.blob.size)}]`;
-          caption.appendChild(meta);
-
-          const saveLink = document.createElement('a');
-          saveLink.href = objectUrl;
-          saveLink.download = safeName;
-          saveLink.className = 'media-save-link';
-          saveLink.textContent = '[save]';
-          caption.appendChild(saveLink);
-
-          mediaWrap.appendChild(caption);
-          bodyEl.appendChild(mediaWrap);
-        } else {
-          const textEl = document.createElement('span');
-          textEl.className = 'msg-text';
-          appendTextWithLinks(textEl, String(record.text || ''));
-          bodyEl.appendChild(textEl);
-        }
-
-        row.appendChild(timeEl);
-        row.appendChild(promptEl);
-        row.appendChild(bodyEl);
-        el.chatArea.appendChild(row);
-
-        if (shouldScroll) scrollToBottom();
-      }
-
-      async function saveAndRenderMessage(record) {
-        let saved = false;
-        try {
-          await dbSaveMessage(record);
-          saved = true;
-        } catch (err) {
-          logSystem(`// peringatan: pesan tidak tersimpan di IndexedDB (${err.message})`, 'error');
-        }
-        renderMessage(record, true);
-        if (saved) {
-          state.totalBytes += calcRecordBytes(record);
-          el.storageValue.textContent = formatBytes(state.totalBytes);
-        }
-      }
-
       function renderBootBanner() {
         logSystem(
-          `// ${APP_NAME} v1.0 — Peer-to-Peer Terminal Chat (tanpa backend)\n` +
-          `// riwayat chat & media disimpan lokal di IndexedDB browser Anda.\n` +
+          `// ${APP_NAME} v2.0 — Supabase Realtime Terminal Chat + IndexedDB Cache\n` +
+          `// masukkan ID teman lalu klik connect untuk masuk room bersama.\n` +
           `// ketik /help untuk melihat daftar command terminal.`
         );
       }
@@ -1601,717 +1502,523 @@
         try {
           const all = await dbGetAllMessages();
           let total = 0;
-          const peerCounts = new Map();
+          const roomCounts = new Map();
 
           for (const rec of all) {
             total += calcRecordBytes(rec);
-            if (doesRecordBelongToOwner(rec, state.myId) && rec.peerId) {
-              peerCounts.set(rec.peerId, (peerCounts.get(rec.peerId) || 0) + 1);
+            if (rec && rec.room_id) {
+              roomCounts.set(rec.room_id, (roomCounts.get(rec.room_id) || 0) + 1);
             }
           }
 
           state.totalBytes = total;
           el.storageValue.textContent = formatBytes(total);
 
-          if (peerCounts.size > 0) {
-            let ownedTotal = 0;
-            const entries = Array.from(peerCounts.entries()).map(([pid, count]) => {
-              ownedTotal += count;
-              return `${pid}: ${count}`;
-            });
-            const preview = entries.slice(0, 5).join(', ') + (entries.length > 5 ? ', ...' : '');
+          if (roomCounts.size > 0) {
+            const preview = Array.from(roomCounts.entries())
+              .slice(0, 4)
+              .map(([rid, count]) => `${rid}: ${count}`)
+              .join(', ');
             logSystem(
-              `// tersimpan ${ownedTotal} pesan dengan ${peerCounts.size} peer (${preview}).\n` +
-              `// connect ke peer untuk memuat riwayat chat spesifik tersebut.`,
+              `// cache lokal siap: ${all.length} pesan di ${roomCounts.size} room (${preview}${roomCounts.size > 4 ? ', ...' : ''}).`,
               'info'
             );
           }
         } catch (err) {
-          logSystem(`// error: gagal memuat ringkasan IndexedDB: ${err.message}`, 'error');
+          logSystem(`// error membaca ringkasan IndexedDB: ${err.message}`, 'error');
         }
       }
 
-      async function loadHistoryForPeer(peerId, conn) {
-        try {
-          const messages = await dbGetMessagesByPeer(peerId, state.myId);
-          if (state.conn !== conn || !state.approved) return;
+      function renderMessage(record, shouldScroll = true, options = {}) {
+        const key = record.remote_id || getMessageKey(record);
+        if (key && state.renderedKeys.has(key)) {
+          return null;
+        }
+        if (key) {
+          state.renderedKeys.add(key);
+        }
 
-          el.chatArea.innerHTML = '';
-          revokeAllObjectUrls();
+        const isMe = record.sender_id === state.myId;
+        const row = document.createElement('div');
+        row.className = `log-entry msg-line ${isMe ? 'sender-me' : 'sender-peer'}`;
+        if (key) row.dataset.msgKey = key;
 
-          renderBootBanner();
-          logSystem(`// terhubung langsung (P2P) dengan ${peerId}`, 'accent');
+        const timeEl = document.createElement('span');
+        timeEl.className = 'msg-meta-time';
+        timeEl.textContent = formatTime(record.created_at || record.timestamp);
 
-          if (messages.length > 0) {
-            logSystem(`// memuat ${messages.length} riwayat chat dengan ${peerId}...`, 'info');
-            for (const rec of messages) {
-              renderMessage(rec, false);
+        const promptEl = document.createElement('span');
+        promptEl.className = 'msg-prompt';
+        promptEl.textContent = isMe ? '[me]$' : `[${record.sender_id || 'peer'}]$`;
+        promptEl.title = isMe ? `anda (${state.myId})` : `peer (${record.sender_id || '-'})`;
+
+        const bodyEl = document.createElement('div');
+        bodyEl.className = 'msg-body';
+
+        if (record.type === 'media') {
+          const mediaWrap = document.createElement('div');
+          mediaWrap.className = 'media-block';
+
+          const mime = String(record.mime || '').toLowerCase();
+          const hasLocalBlob = record.blob instanceof Blob;
+          const remoteUrl = isSafeUrl(record.content) ? record.content : '';
+          const displaySrc = hasLocalBlob ? trackObjectUrl(record.blob) : remoteUrl;
+          const safeName = sanitizeFilename(record.name || deriveFilenameFromUrl(remoteUrl, mime));
+          const displaySize = hasLocalBlob ? record.blob.size : (Number(record.size) || 0);
+
+          let mediaEl = null;
+
+          if (!displaySrc) {
+            const fallback = document.createElement('span');
+            fallback.className = 'log-system is-error';
+            fallback.textContent = `// URL media tidak valid: ${safeName}`;
+            mediaWrap.appendChild(fallback);
+          } else if (mime.startsWith('image/')) {
+            const img = document.createElement('img');
+            img.src = displaySrc;
+            img.alt = safeName;
+            img.className = 'media-frame';
+            img.loading = 'lazy';
+            img.addEventListener('click', () => openLightbox(img.src, safeName));
+            img.addEventListener('load', () => {
+              if (shouldScroll) scrollToBottom();
+              if (!hasLocalBlob && remoteUrl && options.cacheOnView) {
+                cacheRemoteMedia(record);
+              }
+            });
+            mediaEl = img;
+            mediaWrap.appendChild(img);
+          } else if (mime.startsWith('video/')) {
+            const video = document.createElement('video');
+            video.src = displaySrc;
+            video.controls = true;
+            video.playsInline = true;
+            video.preload = 'metadata';
+            video.className = 'media-frame';
+            if (!hasLocalBlob && remoteUrl && options.cacheOnView) {
+              video.addEventListener('play', () => cacheRemoteMedia(record), { once: true });
             }
-            scrollToBottom();
+            mediaEl = video;
+            mediaWrap.appendChild(video);
           } else {
-            logSystem(`// belum ada riwayat chat dengan ${peerId}.`);
+            const fallback = document.createElement('span');
+            fallback.className = 'log-system is-error';
+            fallback.textContent = `// format media tidak didukung: ${safeName}`;
+            mediaWrap.appendChild(fallback);
           }
+
+          const caption = document.createElement('div');
+          caption.className = 'media-caption';
+
+          const meta = document.createElement('span');
+          const sizeLabel = displaySize > 0 ? ` · ${formatBytes(displaySize)}` : '';
+          const cacheLabel = hasLocalBlob ? ' · cached' : '';
+          meta.textContent = `[${safeName}${sizeLabel}${cacheLabel}]`;
+          caption.appendChild(meta);
+
+          if (displaySrc) {
+            const saveLink = document.createElement('a');
+            saveLink.href = displaySrc;
+            saveLink.className = 'media-save-link';
+            saveLink.textContent = '[save]';
+            if (hasLocalBlob) {
+              saveLink.download = safeName;
+            } else {
+              saveLink.target = '_blank';
+              saveLink.rel = 'noopener noreferrer';
+            }
+            caption.appendChild(saveLink);
+          }
+
+          mediaWrap.appendChild(caption);
+          bodyEl.appendChild(mediaWrap);
+
+          row._mediaRefs = { mediaEl, meta, saveLink: caption.querySelector('.media-save-link'), safeName };
+        } else {
+          const textEl = document.createElement('span');
+          textEl.className = 'msg-text';
+          appendTextWithLinks(textEl, String(record.content || record.text || ''));
+          bodyEl.appendChild(textEl);
+        }
+
+        row.appendChild(timeEl);
+        row.appendChild(promptEl);
+        row.appendChild(bodyEl);
+        el.chatArea.appendChild(row);
+
+        if (shouldScroll) scrollToBottom();
+        return row;
+      }
+
+      function updateRenderedMediaToCached(msgKey, blob, safeName) {
+        const rows = el.chatArea.querySelectorAll('.msg-line');
+        for (const row of rows) {
+          if (row.dataset.msgKey !== msgKey || !row._mediaRefs) continue;
+          const { mediaEl, meta, saveLink } = row._mediaRefs;
+          const objectUrl = trackObjectUrl(blob);
+
+          // Hanya ganti src img agar tidak memutus playback video yang sedang berjalan
+          if (mediaEl && mediaEl.tagName === 'IMG') {
+            mediaEl.src = objectUrl;
+          }
+          if (meta) {
+            meta.textContent = `[${safeName} · ${formatBytes(blob.size)} · cached]`;
+          }
+          if (saveLink) {
+            saveLink.href = objectUrl;
+            saveLink.download = safeName;
+            saveLink.removeAttribute('target');
+            saveLink.removeAttribute('rel');
+          }
+          break;
+        }
+      }
+
+      async function cacheRemoteMedia(record) {
+        if (!record || record.type !== 'media') return;
+        const url = record.content;
+        const msgKey = record.remote_id || getMessageKey(record);
+        if (!msgKey || !isSafeUrl(url) || url.startsWith('blob:')) return;
+        if (state.cachingKeys.has(msgKey)) return;
+
+        state.cachingKeys.add(msgKey);
+        try {
+          const existing = await dbFindByRemoteId(msgKey);
+          if (existing && existing.blob instanceof Blob) {
+            return;
+          }
+
+          const resp = await fetch(url);
+          if (!resp.ok) return;
+          const blob = await resp.blob();
+          if (!blob || blob.size <= 0) return;
+
+          const mime = record.mime || blob.type || 'application/octet-stream';
+          const safeName = sanitizeFilename(record.name || deriveFilenameFromUrl(url, mime));
+
+          await dbUpsertMessage({
+            remote_id: msgKey,
+            room_id: record.room_id,
+            sender_id: record.sender_id,
+            type: 'media',
+            content: url,
+            mime,
+            name: safeName,
+            size: blob.size,
+            blob,
+            created_at: record.created_at,
+            timestamp: parseTimestamp(record.created_at || record.timestamp)
+          });
 
           await refreshStorageUsage();
-        } catch (err) {
-          if (state.conn !== conn || !state.approved) return;
-          el.chatArea.innerHTML = '';
-          revokeAllObjectUrls();
-          renderBootBanner();
-          logSystem(`// terhubung langsung (P2P) dengan ${peerId}`, 'accent');
-          logSystem(`// error: gagal memuat riwayat chat dengan ${peerId}: ${err.message}`, 'error');
+          if (state.roomId === record.room_id) {
+            updateRenderedMediaToCached(msgKey, blob, safeName);
+          }
+        } catch (_) {
+          // gagal cache (mis. CORS/offline) -> media tetap tampil via public URL
+        } finally {
+          state.cachingKeys.delete(msgKey);
         }
       }
 
-      function autoResizeTextarea() {
-        el.messageInput.style.height = 'auto';
-        el.messageInput.style.height = `${Math.min(el.messageInput.scrollHeight, 120)}px`;
+      function normalizeRemoteRow(row) {
+        const mime = row.mime || '';
+        const type = row.type === 'media' ? 'media' : 'text';
+        const content = typeof row.content === 'string' ? row.content : '';
+        const createdAt = row.created_at || new Date().toISOString();
+        return {
+          remote_id: getMessageKey(row),
+          room_id: row.room_id || state.roomId,
+          sender_id: row.sender_id || 'peer',
+          type,
+          content,
+          mime,
+          name: type === 'media' ? deriveFilenameFromUrl(content, mime) : '',
+          size: 0,
+          created_at: createdAt,
+          timestamp: parseTimestamp(createdAt)
+        };
       }
 
-      function openLightbox(src, alt) {
-        el.lightboxImg.src = src;
-        el.lightboxImg.alt = alt || 'Pratinjau gambar';
-        el.lightboxModal.classList.add('is-open');
-      }
-
-      function closeLightbox() {
-        el.lightboxModal.classList.remove('is-open');
-        el.lightboxImg.src = '';
-      }
-
-      function openConfirmClearModal() {
-        el.confirmDesc.textContent =
-          `Hapus permanen seluruh riwayat chat teks dan file media (${formatBytes(state.totalBytes)}) dari IndexedDB browser ini? Tindakan ini tidak dapat dibatalkan.`;
-        el.confirmModal.classList.add('is-open');
-        el.cancelClearBtn.focus();
-      }
-
-      function closeConfirmClearModal() {
-        el.confirmModal.classList.remove('is-open');
-      }
-
-      async function executeClearStorage() {
-        closeConfirmClearModal();
-        try {
-          await dbClearAll();
-          revokeAllObjectUrls();
-          el.chatArea.innerHTML = '';
-          state.totalBytes = 0;
-          el.storageValue.textContent = '0.0 KB';
-          logSystem('// semua data chat & media di IndexedDB telah dihapus. storage direset ke 0.0 KB.', 'accent');
-        } catch (err) {
-          logSystem(`// error: gagal membersihkan storage: ${err.message}`, 'error');
-        }
-      }
-
-      // ==================== COMMAND HANDLER ====================
-      function handleCommand(rawInput) {
-        const parts = rawInput.trim().split(/\s+/);
-        const cmd = parts[0].toLowerCase();
-
-        switch (cmd) {
-          case '/help':
-            logSystem(
-              `// daftar command terminal ${APP_NAME}:\n` +
-              `//   /help   → menampilkan daftar command yang tersedia\n` +
-              `//   /clear  → membersihkan layar chat sementara (IndexedDB tetap aman)\n` +
-              `//   /id     → menampilkan ulang ID chat milik Anda\n` +
-              `// saat ada permintaan koneksi masuk, balas "yes" untuk menerima atau "no" untuk menolak.\n` +
-              `// setelah terhubung, riwayat chat dengan peer tersebut akan dimuat otomatis.`,
-              'info'
-            );
-            return true;
-
-          case '/clear':
-            revokeAllObjectUrls();
-            el.chatArea.innerHTML = '';
-            logSystem('// layar chat dibersihkan sementara. data di IndexedDB tetap tersimpan (refresh untuk memuat ulang).');
-            return true;
-
-          case '/id':
-            if (state.myId) {
-              logSystem(`// id anda: ${state.myId}`, 'accent');
-            } else {
-              logSystem('// id belum siap. menunggu koneksi ke signaling server PeerJS...', 'error');
-            }
-            return true;
-
-          default:
-            logSystem(`// error: command tidak dikenal "${cmd}". ketik /help untuk daftar command.`, 'error');
-            return true;
-        }
-      }
-
-      // ==================== PEERJS (P2P + CHUNKED MEDIA) ====================
-      function initPeer(customId) {
-        if (typeof Peer === 'undefined') {
-          el.myPeerId.textContent = 'unavailable';
+      // ==================== SUPABASE INIT, ROOM & REALTIME ====================
+      function initSupabase() {
+        if (!window.supabase || typeof window.supabase.createClient !== 'function') {
           setStatus('offline');
-          logSystem('// error: gagal memuat PeerJS dari CDN. periksa koneksi internet lalu refresh halaman.', 'error');
-          return;
+          logSystem('// error: gagal memuat Supabase JS client dari CDN. periksa koneksi internet lalu refresh.', 'error');
+          return false;
         }
+        if (!state.supabase) {
+          state.supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+          logSystem(`// supabase client siap. id anda: ${state.myId}`, 'accent');
+        }
+        return true;
+      }
 
-        if (state.peer) {
+      async function unsubscribeCurrentChannel() {
+        const oldChannel = state.channel;
+        state.channel = null;
+        if (oldChannel && state.supabase) {
           try {
-            state.peer.destroy();
+            await state.supabase.removeChannel(oldChannel);
           } catch (_) {
             // abaikan
           }
-          state.peer = null;
-        }
-
-        const candidateId = customId || generateShortId();
-        el.myPeerId.textContent = 'connecting...';
-        el.copyIdBtn.disabled = true;
-
-        const peer = new Peer(candidateId, PEER_CONFIG);
-        state.peer = peer;
-
-        peer.on('open', (id) => {
-          state.myId = id;
-          state.idRetries = 0;
-          try { sessionStorage.setItem(SESSION_ID_KEY, id); } catch (_) {}
-          if (state.isPrimaryId) {
-            try { localStorage.setItem(PRIMARY_ID_KEY, id); } catch (_) {}
-          }
-          el.myPeerId.textContent = id;
-          el.copyIdBtn.disabled = false;
-          logSystem(`// peer siap. id anda: ${id}`, 'accent');
-          if (state.status !== 'connected' && state.status !== 'connecting') {
-            setStatus('offline');
-          }
-        });
-
-        peer.on('connection', (incomingConn) => {
-          // Tolak koneksi baru jika sedang terhubung atau sedang memproses permintaan lain
-          if (state.conn && (state.conn.open || state.status === 'connecting')) {
-            incomingConn.on('open', () => {
-              try {
-                incomingConn.send({ type: 'system', text: 'Peer sedang sibuk dengan sesi atau permintaan lain.' });
-              } catch (_) {
-                // abaikan jika sudah tertutup
-              }
-              setTimeout(() => {
-                try { incomingConn.close(); } catch (_) {}
-              }, 150);
-            });
-            logSystem(`// koneksi masuk dari ${incomingConn.peer} ditolak (sedang sibuk dengan ${state.conn.peer}).`);
-            return;
-          }
-
-          if (state.conn) {
-            cleanupConnection();
-          }
-
-          state.conn = incomingConn;
-          state.connRole = 'incoming';
-          state.approved = false;
-          state.requestPrompted = false;
-          state.activePeerId = '';
-          el.messageInput.placeholder = PENDING_REPLY_PLACEHOLDER;
-          setStatus('connecting', 'pending');
-          bindConnection(incomingConn);
-        });
-
-        peer.on('disconnected', () => {
-          if (state.status !== 'connected') {
-            setStatus('disconnected');
-          }
-          logSystem('// peringatan: terputus dari signaling server PeerJS. mencoba menyambung ulang...', 'error');
-          if (peer && !peer.destroyed) {
-            setTimeout(() => {
-              if (peer && !peer.destroyed && peer.disconnected) {
-                try {
-                  peer.reconnect();
-                } catch (_) {
-                  // abaikan
-                }
-              }
-            }, 2000);
-          }
-        });
-
-        peer.on('error', (err) => {
-          const type = err && err.type ? err.type : 'unknown';
-
-          if (type === 'unavailable-id' && state.idRetries < MAX_ID_RETRIES) {
-            state.idRetries += 1;
-            logSystem(`// id bentrok, membuat id baru (${state.idRetries}/${MAX_ID_RETRIES})...`);
-            releasePeerIdLock();
-            const nextId = generateShortId();
-            tryAcquireIdLock(nextId).then(() => initPeer(nextId));
-            return;
-          }
-
-          let humanMsg = err && err.message ? err.message : 'terjadi kesalahan koneksi.';
-          if (type === 'peer-unavailable') {
-            humanMsg = 'ID teman tidak ditemukan atau sedang offline.';
-            if (state.status === 'connecting' && state.connRole === 'outgoing') {
-              cleanupConnection();
-              setStatus('offline');
-            }
-          } else if (type === 'invalid-id') {
-            humanMsg = 'format ID tidak valid.';
-          } else if (type === 'network' || type === 'server-error' || type === 'socket-error') {
-            humanMsg = 'gagal terhubung ke signaling server PeerJS. periksa koneksi internet.';
-            if (state.status === 'connecting') setStatus('disconnected');
-          } else if (type === 'browser-incompatible') {
-            humanMsg = 'browser ini tidak mendukung WebRTC DataChannel.';
-          }
-
-          logSystem(`// error [${type}]: ${humanMsg}`, 'error');
-        });
-      }
-
-      function clearPromptTimer() {
-        if (state.promptTimer) {
-          clearTimeout(state.promptTimer);
-          state.promptTimer = null;
         }
       }
 
-      function promptIncomingRequest(peerId) {
-        if (state.requestPrompted) return;
-        state.requestPrompted = true;
-        clearPromptTimer();
-        logSystem(
-          `// ${peerId} ingin connect dengan Anda. balas "yes" di chat atau klik tombol "accept" untuk menerima ("no" / "reject" untuk menolak).`,
-          'info'
-        );
-        el.messageInput.focus();
-      }
-
-      function resetConnectionState() {
-        clearPromptTimer();
-        state.conn = null;
-        state.connRole = '';
-        state.approved = false;
-        state.requestPrompted = false;
-        state.activePeerId = '';
-        state.historyLoadPromise = null;
-        state.incomingTransfers.clear();
-        el.messageInput.placeholder = DEFAULT_MESSAGE_PLACEHOLDER;
+      async function disconnectRoom(showLog = true) {
+        const prevRoom = state.roomId;
+        state.roomToken += 1;
+        await unsubscribeCurrentChannel();
+        state.roomId = '';
+        state.peerId = '';
+        state.renderedKeys.clear();
         hideTransferProgress();
+        setStatus('offline');
+        if (showLog && prevRoom) {
+          logSystem(`// keluar dari room ${prevRoom}.`);
+        }
       }
 
-      function closeConnDeferred(conn, delayMs = 150) {
-        if (!conn) return;
-        setTimeout(() => {
-          try { conn.close(); } catch (_) {}
-        }, delayMs);
-      }
+      async function handleRealtimeInsert(rawRow, expectedRoomId, expectedToken) {
+        if (!rawRow || expectedToken !== state.roomToken || state.roomId !== expectedRoomId) return;
+        if (rawRow.room_id && rawRow.room_id !== expectedRoomId) return;
 
-      function finalizeConnection(conn) {
-        if (!conn || state.conn !== conn || state.approved) return;
-        clearPromptTimer();
-        state.approved = true;
-        state.activePeerId = conn.peer;
-        el.messageInput.placeholder = DEFAULT_MESSAGE_PLACEHOLDER;
-        el.peerIdInput.value = conn.peer;
-        setStatus('connected');
-
-        const loadPromise = loadHistoryForPeer(conn.peer, conn).finally(() => {
-          if (state.historyLoadPromise === loadPromise) {
-            state.historyLoadPromise = null;
-          }
-        });
-        state.historyLoadPromise = loadPromise;
-        el.messageInput.focus();
-      }
-
-      function acceptIncomingConnection() {
-        const conn = state.conn;
-        if (!conn || state.connRole !== 'incoming' || state.approved) return;
-        if (!conn.open) {
-          logSystem(`// error: koneksi dari ${conn.peer} belum siap atau sudah terputus.`, 'error');
-          cleanupConnection();
-          setStatus('offline');
+        const record = normalizeRemoteRow(rawRow);
+        if (state.renderedKeys.has(record.remote_id)) {
           return;
         }
-        try {
-          conn.send({
-            type: 'connect-accept',
-            from: state.myId,
-            timestamp: Date.now()
-          });
-          finalizeConnection(conn);
-        } catch (err) {
-          logSystem(`// error menerima koneksi dari ${conn.peer}: ${err.message}`, 'error');
-          cleanupConnection();
-          setStatus('offline');
-        }
-      }
 
-      function rejectIncomingConnection() {
-        const conn = state.conn;
-        if (!conn || state.connRole !== 'incoming' || state.approved) return;
-        const targetPeer = conn.peer;
-        try {
-          if (conn.open) {
-            conn.send({
-              type: 'connect-reject',
-              from: state.myId,
-              timestamp: Date.now()
-            });
-          }
-        } catch (_) {
-          // abaikan jika sudah tertutup
-        }
-        resetConnectionState();
-        setStatus('offline');
-        closeConnDeferred(conn);
-        logSystem(`// permintaan koneksi dari ${targetPeer} ditolak.`);
-      }
+        // Cek apakah sudah ada versi lokal (mis. salinan blob saat pengirim baru upload)
+        const cached = await dbFindByRemoteId(record.remote_id);
+        if (expectedToken !== state.roomToken || state.roomId !== expectedRoomId) return;
 
-      function cancelOutgoingConnection() {
-        const conn = state.conn;
-        if (!conn || state.connRole !== 'outgoing' || state.approved) return;
-        const targetPeer = conn.peer;
-        try {
-          if (conn.open) {
-            conn.send({
-              type: 'connect-cancel',
-              from: state.myId,
-              timestamp: Date.now()
-            });
-          }
-        } catch (_) {
-          // abaikan jika sudah tertutup
-        }
-        resetConnectionState();
-        setStatus('offline');
-        closeConnDeferred(conn);
-        logSystem(`// permintaan koneksi ke ${targetPeer} dibatalkan.`);
-      }
-
-      function bindConnection(conn) {
-        state.conn = conn;
-
-        conn.on('open', () => {
-          if (state.conn !== conn) return;
-
-          if (state.connRole === 'outgoing') {
-            setStatus('connecting', 'waiting');
-            try {
-              conn.send({
-                type: 'connect-request',
-                from: state.myId,
-                timestamp: Date.now()
-              });
-              logSystem(
-                `// permintaan koneksi terkirim ke ${conn.peer}. menunggu balasan "yes" di chat...`,
-                'info'
-              );
-            } catch (err) {
-              logSystem(`// error mengirim permintaan koneksi: ${err.message}`, 'error');
-              cleanupConnection();
-              setStatus('offline');
+        const merged = cached
+          ? {
+              ...record,
+              blob: cached.blob instanceof Blob ? cached.blob : undefined,
+              size: cached.blob instanceof Blob ? cached.blob.size : (cached.size || 0),
+              name: cached.name || record.name
             }
-          } else if (state.connRole === 'incoming') {
-            setStatus('connecting', 'pending');
-            if (!state.requestPrompted) {
-              clearPromptTimer();
-              state.promptTimer = setTimeout(() => {
-                if (state.conn === conn && state.connRole === 'incoming' && !state.approved) {
-                  promptIncomingRequest(conn.peer);
-                }
-              }, 600);
-            }
-          }
-        });
+          : record;
 
-        conn.on('data', (payload) => {
-          handleIncomingData(payload, conn).catch((err) => {
-            logSystem(`// error memproses data masuk: ${err.message}`, 'error');
-            hideTransferProgress();
-          });
-        });
+        renderMessage(merged, true, { cacheOnView: true });
 
-        conn.on('close', () => {
-          if (state.conn !== conn) return;
-          const closedPeer = conn.peer;
-          const wasApproved = state.approved;
-          const prevRole = state.connRole;
-          resetConnectionState();
-          setStatus('disconnected');
-          if (wasApproved) {
-            logSystem(`// koneksi dengan ${closedPeer} terputus.`, 'error');
-          } else if (prevRole === 'outgoing') {
-            logSystem(`// koneksi dengan ${closedPeer} ditutup sebelum disetujui.`, 'error');
-          } else {
-            logSystem(`// permintaan koneksi dari ${closedPeer} berakhir.`, 'info');
-          }
-        });
-
-        conn.on('error', (err) => {
-          if (state.conn !== conn) return;
-          logSystem(`// error koneksi P2P: ${err && err.message ? err.message : 'tidak diketahui'}`, 'error');
-          hideTransferProgress();
-        });
-      }
-
-      function cleanupConnection() {
-        const old = state.conn;
-        resetConnectionState();
-        if (old) {
+        if (!cached) {
           try {
-            old.close();
-          } catch (_) {
-            // abaikan
+            await dbUpsertMessage(record);
+            await refreshStorageUsage();
+          } catch (err) {
+            logSystem(`// peringatan: gagal menyimpan cache pesan (${err.message})`, 'error');
           }
+        }
+
+        // Untuk media baru dari peer lain tanpa cache lokal, simpan versi lokal ke IndexedDB
+        if (merged.type === 'media' && !(merged.blob instanceof Blob) && merged.sender_id !== state.myId) {
+          cacheRemoteMedia(merged);
         }
       }
 
-      function connectToPeer() {
-        if (state.status === 'connected') {
-          const target = state.conn ? state.conn.peer : '';
-          cleanupConnection();
-          setStatus('offline');
-          logSystem(target ? `// memutus koneksi dari ${target}.` : '// koneksi dibatalkan.');
+      async function connectToRoom() {
+        if (state.status === 'connected' || state.status === 'connecting') {
+          await disconnectRoom(true);
           return;
         }
 
-        if (state.status === 'connecting') {
-          if (state.connRole === 'incoming' && !state.approved) {
-            rejectIncomingConnection();
-            return;
-          }
-          if (state.connRole === 'outgoing' && !state.approved) {
-            cancelOutgoingConnection();
-            return;
-          }
-          cleanupConnection();
-          setStatus('offline');
-          logSystem('// koneksi dibatalkan.');
-          return;
-        }
+        if (!initSupabase()) return;
 
-        if (!state.peer || state.peer.destroyed || !state.myId) {
-          logSystem('// error: peer lokal belum siap. tunggu beberapa detik atau refresh halaman.', 'error');
-          return;
-        }
-
-        const targetId = el.peerIdInput.value.trim();
-        if (!targetId) {
+        const targetPeerId = el.peerIdInput.value.trim();
+        if (!targetPeerId) {
           logSystem('// error: masukkan ID teman terlebih dahulu.', 'error');
           el.peerIdInput.focus();
           return;
         }
-        if (targetId === state.myId) {
-          logSystem('// error: tidak bisa terhubung ke ID milik sendiri.', 'error');
+        if (targetPeerId === state.myId) {
+          logSystem('// error: tidak bisa masuk room dengan ID milik sendiri.', 'error');
           return;
         }
-        if (!isValidPeerId(targetId)) {
-          logSystem('// error: format ID teman tidak valid (hanya huruf, angka, "-" atau "_").', 'error');
+        if (!isValidUserId(targetPeerId)) {
+          logSystem('// error: format ID teman tidak valid (hanya huruf, angka, "-" atau "_", 3-48 karakter).', 'error');
           return;
         }
 
-        state.connRole = 'outgoing';
-        state.approved = false;
-        state.requestPrompted = false;
-        state.activePeerId = '';
+        const roomId = buildRoomId(state.myId, targetPeerId);
+        const token = ++state.roomToken;
+
+        await unsubscribeCurrentChannel();
+        if (token !== state.roomToken) return;
+
+        state.peerId = targetPeerId;
+        state.roomId = roomId;
+        state.renderedKeys.clear();
         setStatus('connecting', 'connecting');
-        logSystem(`// mencoba terhubung ke ${targetId}...`, 'info');
 
+        el.chatArea.innerHTML = '';
+        revokeAllObjectUrls();
+        renderBootBanner();
+        logSystem(`// masuk ke room ${roomId} (peer: ${targetPeerId})...`, 'info');
+
+        // 1. Ambil 50 pesan terbaru dari Supabase
+        let remoteRecords = [];
+        let fetchFailed = false;
         try {
-          const conn = state.peer.connect(targetId, { reliable: true });
-          if (!conn) {
-            resetConnectionState();
-            setStatus('offline');
-            logSystem('// error: gagal membuat koneksi PeerJS.', 'error');
-            return;
+          const { data, error } = await state.supabase
+            .from(MESSAGES_TABLE)
+            .select('*')
+            .eq('room_id', roomId)
+            .order('created_at', { ascending: false })
+            .limit(HISTORY_LIMIT);
+
+          if (token !== state.roomToken) return;
+
+          if (error) {
+            fetchFailed = true;
+            logSystem(`// error memuat riwayat Supabase: ${error.message}`, 'error');
+          } else if (Array.isArray(data)) {
+            remoteRecords = data.map(normalizeRemoteRow);
+            remoteRecords.sort((a, b) => a.timestamp - b.timestamp || String(a.remote_id).localeCompare(String(b.remote_id)));
           }
-          bindConnection(conn);
         } catch (err) {
-          resetConnectionState();
-          setStatus('offline');
-          logSystem(`// error: ${err.message}`, 'error');
+          if (token !== state.roomToken) return;
+          fetchFailed = true;
+          logSystem(`// error koneksi saat memuat riwayat: ${err.message}`, 'error');
         }
+
+        // 2. Gabungkan dengan cache lokal IndexedDB (agar media ter-cache tidak diunduh ulang)
+        let cachedRows = [];
+        try {
+          cachedRows = await dbGetMessagesByRoom(roomId);
+        } catch (_) {
+          cachedRows = [];
+        }
+        if (token !== state.roomToken) return;
+
+        const cacheByRemoteId = new Map();
+        for (const row of cachedRows) {
+          if (row && row.remote_id) {
+            cacheByRemoteId.set(String(row.remote_id), row);
+          }
+        }
+
+        if (!fetchFailed) {
+          if (remoteRecords.length > 0) {
+            logSystem(`// memuat ${remoteRecords.length} pesan terbaru dari room ${roomId}...`, 'info');
+            for (const rec of remoteRecords) {
+              const local = cacheByRemoteId.get(rec.remote_id);
+              const toRender = local
+                ? {
+                    ...rec,
+                    blob: local.blob instanceof Blob ? local.blob : undefined,
+                    size: local.blob instanceof Blob ? local.blob.size : (local.size || 0),
+                    name: local.name || rec.name
+                  }
+                : rec;
+
+              renderMessage(toRender, false, { cacheOnView: true });
+
+              if (!local) {
+                try {
+                  await dbUpsertMessage(rec);
+                } catch (_) {
+                  // abaikan kegagalan cache per item
+                }
+              }
+            }
+            scrollToBottom();
+            await refreshStorageUsage();
+          } else {
+            logSystem(`// belum ada riwayat pesan di room ${roomId}.`);
+          }
+        } else if (cachedRows.length > 0) {
+          logSystem(`// menampilkan ${cachedRows.length} pesan dari cache IndexedDB lokal.`, 'info');
+          for (const rec of cachedRows.slice(-HISTORY_LIMIT)) {
+            renderMessage(rec, false, { cacheOnView: false });
+          }
+          scrollToBottom();
+        }
+
+        if (token !== state.roomToken) return;
+
+        // 3. Aktifkan subscription Supabase Realtime (postgres_changes INSERT)
+        const channel = state.supabase
+          .channel(`room:${roomId}:${token}`)
+          .on(
+            'postgres_changes',
+            {
+              event: 'INSERT',
+              schema: 'public',
+              table: MESSAGES_TABLE,
+              filter: `room_id=eq.${roomId}`
+            },
+            (payload) => {
+              if (payload && payload.new) {
+                handleRealtimeInsert(payload.new, roomId, token);
+              }
+            }
+          )
+          .subscribe((subStatus, err) => {
+            if (token !== state.roomToken || state.channel !== channel) return;
+
+            if (subStatus === 'SUBSCRIBED') {
+              setStatus('connected', 'connected');
+              logSystem(`// realtime aktif di room ${roomId}`, 'accent');
+              el.messageInput.focus();
+            } else if (subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT') {
+              setStatus('disconnected', 'disconnected');
+              const detail = err && err.message ? ` (${err.message})` : '';
+              logSystem(`// error: subscription realtime gagal [${subStatus}]${detail}`, 'error');
+            } else if (subStatus === 'CLOSED') {
+              setStatus('disconnected', 'offline');
+            }
+          });
+
+        state.channel = channel;
       }
 
-      async function handleIncomingData(payload, conn) {
-        if (!payload || typeof payload !== 'object') return;
-        const peerId = conn.peer;
-
-        switch (payload.type) {
-          case 'connect-request': {
-            if (conn !== state.conn || state.connRole !== 'incoming' || state.approved) return;
-            promptIncomingRequest(peerId);
-            return;
-          }
-
-          case 'connect-accept': {
-            if (conn !== state.conn || state.connRole !== 'outgoing' || state.approved) return;
-            finalizeConnection(conn);
-            return;
-          }
-
-          case 'connect-reject': {
-            if (conn !== state.conn || state.connRole !== 'outgoing' || state.approved) return;
-            resetConnectionState();
-            setStatus('offline');
-            closeConnDeferred(conn);
-            logSystem(`// ${peerId} menolak permintaan koneksi.`, 'error');
-            return;
-          }
-
-          case 'connect-cancel': {
-            if (conn !== state.conn || state.connRole !== 'incoming' || state.approved) return;
-            resetConnectionState();
-            setStatus('offline');
-            closeConnDeferred(conn);
-            logSystem(`// ${peerId} membatalkan permintaan koneksi.`, 'info');
-            return;
-          }
-
-          case 'system': {
-            if (payload.text) {
-              logSystem(`// [peer]: ${String(payload.text)}`, 'info');
-            }
-            return;
-          }
-
-          case 'text': {
-            if (conn !== state.conn || !state.approved) return;
-            const text = typeof payload.text === 'string' ? payload.text : '';
-            if (!text.trim()) return;
-            if (state.historyLoadPromise) await state.historyLoadPromise;
-            if (conn !== state.conn || !state.approved) return;
-            await saveAndRenderMessage({
-              uid: payload.uid || generateMessageUid(),
-              ownerId: state.myId,
-              sender: 'peer',
-              type: 'text',
-              text,
-              timestamp: Number(payload.timestamp) || Date.now(),
-              peerId
-            });
-            return;
-          }
-
-          case 'media-start': {
-            if (conn !== state.conn || !state.approved) return;
-            const totalSize = Number(payload.size) || 0;
-            const totalChunks = Number(payload.totalChunks) || 0;
-            const mime = String(payload.mime || '');
-            const name = sanitizeFilename(payload.name);
-
-            if (!isSupportedMediaMime(mime)) {
-              logSystem(`// error: peer mengirim tipe file tidak didukung (${name}).`, 'error');
-              return;
-            }
-            if (totalSize <= 0 || totalSize > MAX_MEDIA_BYTES || totalChunks <= 0) {
-              logSystem(`// error: ukuran file dari peer tidak valid atau melebihi ${formatBytes(MAX_MEDIA_BYTES)} (${name}).`, 'error');
-              return;
-            }
-
-            state.incomingTransfers.set(payload.transferId, {
-              transferId: payload.transferId,
-              name,
-              mime,
-              size: totalSize,
-              totalChunks,
-              receivedChunks: 0,
-              receivedBytes: 0,
-              chunks: new Array(totalChunks),
-              timestamp: Number(payload.timestamp) || Date.now(),
-              peerId
-            });
-
-            showTransferProgress(`// menerima ${name}...`, 0);
-            return;
-          }
-
-          case 'media-chunk': {
-            if (conn !== state.conn || !state.approved) return;
-            const transfer = state.incomingTransfers.get(payload.transferId);
-            if (!transfer) return;
-
-            const idx = Number(payload.index);
-            if (!Number.isInteger(idx) || idx < 0 || idx >= transfer.totalChunks) return;
-            if (transfer.chunks[idx]) return;
-
-            const bytes = await normalizeBinaryChunk(payload.data);
-            if (transfer.receivedBytes + bytes.byteLength > MAX_MEDIA_BYTES) {
-              state.incomingTransfers.delete(payload.transferId);
-              hideTransferProgress();
-              logSystem(`// error: data media dari peer melebihi batas ${formatBytes(MAX_MEDIA_BYTES)} (${transfer.name}).`, 'error');
-              return;
-            }
-            transfer.chunks[idx] = bytes;
-            transfer.receivedChunks += 1;
-            transfer.receivedBytes += bytes.byteLength;
-
-            const pct = (transfer.receivedChunks / transfer.totalChunks) * 100;
-            showTransferProgress(`// menerima ${transfer.name}...`, pct);
-            return;
-          }
-
-          case 'media-end': {
-            if (conn !== state.conn || !state.approved) return;
-            const transfer = state.incomingTransfers.get(payload.transferId);
-            if (!transfer) return;
-            state.incomingTransfers.delete(payload.transferId);
-
-            if (transfer.receivedChunks !== transfer.totalChunks) {
-              hideTransferProgress();
-              logSystem(`// error: transfer media "${transfer.name}" tidak lengkap.`, 'error');
-              return;
-            }
-
-            const blob = new Blob(transfer.chunks, { type: transfer.mime });
-            hideTransferProgress();
-
-            if (state.historyLoadPromise) await state.historyLoadPromise;
-            if (conn !== state.conn || !state.approved) return;
-
-            await saveAndRenderMessage({
-              uid: transfer.transferId,
-              ownerId: state.myId,
-              sender: 'peer',
-              type: 'media',
-              name: transfer.name,
-              mime: transfer.mime,
-              size: blob.size,
-              blob,
-              timestamp: transfer.timestamp,
-              peerId: transfer.peerId
-            });
-            return;
-          }
-
-          default:
-            break;
-        }
-      }
-
+      // ==================== SEND TEXT & MEDIA ====================
       async function sendTextMessage(text) {
-        if (!state.conn || !state.conn.open || !state.approved) {
-          logSystem('// error: belum terhubung ke peer. masukkan ID teman lalu klik connect.', 'error');
+        if (!state.supabase || !state.roomId || state.status === 'offline') {
+          logSystem('// error: belum terhubung ke room. masukkan ID teman lalu klik connect.', 'error');
           return;
         }
 
-        if (state.historyLoadPromise) await state.historyLoadPromise;
-        if (!state.conn || !state.conn.open || !state.approved) return;
-
-        const record = {
-          uid: generateMessageUid(),
-          ownerId: state.myId,
-          sender: 'me',
+        const roomId = state.roomId;
+        const token = state.roomToken;
+        const payload = {
+          room_id: roomId,
+          sender_id: state.myId,
           type: 'text',
-          text,
-          timestamp: Date.now(),
-          peerId: state.conn.peer
+          content: text
         };
 
         try {
-          state.conn.send({
-            type: 'text',
-            uid: record.uid,
-            text: record.text,
-            timestamp: record.timestamp
-          });
-          await saveAndRenderMessage(record);
+          const { data, error } = await state.supabase
+            .from(MESSAGES_TABLE)
+            .insert(payload)
+            .select()
+            .single();
+
+          if (error) {
+            logSystem(`// error mengirim pesan: ${error.message}`, 'error');
+            return;
+          }
+
+          if (token !== state.roomToken || state.roomId !== roomId) return;
+
+          const record = data
+            ? normalizeRemoteRow(data)
+            : normalizeRemoteRow({
+                ...payload,
+                created_at: new Date().toISOString()
+              });
+
+          renderMessage(record, true);
+          try {
+            await dbUpsertMessage(record);
+            await refreshStorageUsage();
+          } catch (dbErr) {
+            logSystem(`// peringatan: pesan terkirim, namun gagal dicache lokal (${dbErr.message})`, 'error');
+          }
         } catch (err) {
           logSystem(`// error mengirim pesan: ${err.message}`, 'error');
         }
@@ -2320,13 +2027,13 @@
       async function sendMediaFile(file) {
         if (!file) return;
 
-        if (state.isSendingMedia) {
-          logSystem('// peringatan: tunggu hingga pengiriman file sebelumnya selesai.', 'error');
+        if (state.isUploadingMedia) {
+          logSystem('// peringatan: tunggu hingga unggahan media sebelumnya selesai.', 'error');
           return;
         }
 
-        if (!state.conn || !state.conn.open || !state.approved) {
-          logSystem('// error: belum terhubung ke peer (atau masih menunggu balasan "yes"). tidak dapat mengirim media.', 'error');
+        if (!state.supabase || !state.roomId || state.status === 'offline') {
+          logSystem('// error: belum terhubung ke room. tidak dapat mengirim media.', 'error');
           return;
         }
 
@@ -2340,141 +2047,220 @@
           return;
         }
 
-        const willCompressImage = isCompressibleImageMime(file.type);
-        if (!willCompressImage && file.size > MAX_MEDIA_BYTES) {
+        const isVideo = file.type.startsWith('video/');
+        const shouldCompress = isCompressibleImage(file);
+
+        if (isVideo && file.size > MAX_VIDEO_BYTES) {
           logSystem(
-            `// error: ukuran file "${sanitizeFilename(file.name)}" (${formatBytes(file.size)}) melebihi batas maksimal ${formatBytes(MAX_MEDIA_BYTES)}.`,
+            `// error: ukuran video "${sanitizeFilename(file.name)}" (${formatBytes(file.size)}) melebihi batas maksimal 15.0 MB.`,
             'error'
           );
           return;
         }
 
-        state.isSendingMedia = true;
+        if (!isVideo && !shouldCompress && file.size > MAX_OTHER_MEDIA_BYTES) {
+          logSystem(
+            `// error: ukuran file "${sanitizeFilename(file.name)}" (${formatBytes(file.size)}) melebihi batas maksimal 15.0 MB.`,
+            'error'
+          );
+          return;
+        }
+
+        state.isUploadingMedia = true;
         el.mediaBtn.disabled = true;
 
-        const targetPeerId = state.conn.peer;
-        let sendBlob = file;
-        let sendMime = file.type;
+        const roomId = state.roomId;
+        const token = state.roomToken;
+        let uploadBlob = file;
+        let uploadMime = file.type;
         let safeName = sanitizeFilename(file.name);
 
         try {
-          if (willCompressImage) {
-            const origSize = file.size;
+          // 1. Jika gambar (selain GIF/SVG): resize proporsional maks 1280px & kompres ke JPEG 0.78
+          if (shouldCompress) {
+            showTransferProgress(`// mengompresi ${safeName}...`, 20);
             try {
-              const result = await compressAndResizeImage(file);
-              sendBlob = result.blob;
-              sendMime = result.mime;
+              const result = await compressImageToJpeg(file);
+              uploadBlob = result.blob;
+              uploadMime = result.mime;
               safeName = result.name;
-
-              const qualityPct = Math.round(IMAGE_COMPRESS_QUALITY * 100);
-              const ratioPct = Math.round(IMAGE_COMPRESS_RATIO * 100);
-              if (result.resized) {
-                logSystem(
-                  `// foto dikompresi (${ratioPct}%, kualitas ${qualityPct}%) & di-resize: ${result.origWidth}x${result.origHeight} → ${result.width}x${result.height} (${formatBytes(origSize)} → ${formatBytes(sendBlob.size)})`,
-                  'info'
-                );
-              } else if (result.compressed) {
-                logSystem(
-                  `// foto dikompresi (${ratioPct}%, kualitas ${qualityPct}%): ${result.width}x${result.height} (${formatBytes(origSize)} → ${formatBytes(sendBlob.size)})`,
-                  'info'
-                );
-              } else {
-                logSystem(
-                  `// foto sudah optimal (${result.width}x${result.height}, ${formatBytes(origSize)}), dikirim apa adanya.`,
-                  'info'
-                );
-              }
-            } catch (compErr) {
               logSystem(
-                `// peringatan: gagal mengompresi foto "${safeName}" (${compErr.message}), mencoba kirim file asli.`,
-                'error'
+                `// image compressed: ${formatSizeCompact(result.origSize)} -> ${formatSizeCompact(uploadBlob.size)}` +
+                (result.resized ? ` (${result.origWidth}x${result.origHeight} -> ${result.width}x${result.height})` : ''),
+                'info'
               );
+            } catch (compErr) {
+              logSystem(`// peringatan: gagal mengompresi gambar (${compErr.message}), mengunggah file asli.`, 'error');
             }
           }
 
-          if (sendBlob.size > MAX_MEDIA_BYTES) {
-            throw new Error(
-              `ukuran file (${formatBytes(sendBlob.size)}) melebihi batas maksimal ${formatBytes(MAX_MEDIA_BYTES)}.`
-            );
+          if (token !== state.roomToken || state.roomId !== roomId) {
+            hideTransferProgress();
+            return;
           }
 
-          if (!state.conn || !state.conn.open || !state.approved) {
-            throw new Error('koneksi terputus sebelum pengiriman dimulai.');
-          }
+          // 2. Upload file ke Supabase Storage bucket chat-media
+          const objectPath = `${roomId}/${Date.now()}-${generateShortUid()}-${safeName}`;
+          showTransferProgress(`// mengunggah ${safeName}...`, 55);
 
-          const transferId = generateMessageUid();
-          const timestamp = Date.now();
-          const totalChunks = Math.ceil(sendBlob.size / CHUNK_SIZE);
-
-          const buffer = await sendBlob.arrayBuffer();
-          const uint8 = new Uint8Array(buffer);
-
-          state.conn.send({
-            type: 'media-start',
-            transferId,
-            name: safeName,
-            mime: sendMime,
-            size: sendBlob.size,
-            totalChunks,
-            timestamp
-          });
-
-          showTransferProgress(`// mengirim ${safeName}...`, 0);
-
-          for (let i = 0; i < totalChunks; i++) {
-            if (!state.conn || !state.conn.open) {
-              throw new Error('koneksi terputus saat mengirim media.');
-            }
-            const start = i * CHUNK_SIZE;
-            const end = Math.min(start + CHUNK_SIZE, uint8.byteLength);
-            const slice = uint8.slice(start, end);
-
-            state.conn.send({
-              type: 'media-chunk',
-              transferId,
-              index: i,
-              data: slice.buffer
+          const { error: uploadError } = await state.supabase.storage
+            .from(STORAGE_BUCKET)
+            .upload(objectPath, uploadBlob, {
+              contentType: uploadMime,
+              cacheControl: '31536000',
+              upsert: false
             });
 
-            showTransferProgress(`// mengirim ${safeName}...`, ((i + 1) / totalChunks) * 100);
-
-            // Beri ruang ke event loop & DataChannel buffer agar UI tetap responsif
-            if (i % 6 === 0) {
-              await new Promise((r) => setTimeout(r, 8));
-            }
+          if (uploadError) {
+            throw new Error(`upload Storage gagal: ${uploadError.message}`);
           }
 
-          state.conn.send({
-            type: 'media-end',
-            transferId
-          });
+          const { data: pubData } = state.supabase.storage
+            .from(STORAGE_BUCKET)
+            .getPublicUrl(objectPath);
 
+          const publicUrl = pubData && pubData.publicUrl ? pubData.publicUrl : '';
+          if (!publicUrl) {
+            throw new Error('gagal mendapatkan public URL dari Supabase Storage.');
+          }
+
+          // 3. Simpan metadata pesan ke tabel messages
+          showTransferProgress(`// mengirim metadata ${safeName}...`, 85);
+
+          const payload = {
+            room_id: roomId,
+            sender_id: state.myId,
+            type: 'media',
+            content: publicUrl,
+            mime: uploadMime
+          };
+
+          const { data, error: insertError } = await state.supabase
+            .from(MESSAGES_TABLE)
+            .insert(payload)
+            .select()
+            .single();
+
+          if (insertError) {
+            throw new Error(`insert pesan gagal: ${insertError.message}`);
+          }
+
+          showTransferProgress(`// selesai: ${safeName}`, 100);
           hideTransferProgress();
 
-          // Simpan Blob hasil kompresi/resize (atau asli) ke IndexedDB lokal pengirim
-          const blob = new Blob([buffer], { type: sendMime });
-          await saveAndRenderMessage({
-            uid: transferId,
-            ownerId: state.myId,
-            sender: 'me',
-            type: 'media',
+          const localRecord = {
+            ...(data ? normalizeRemoteRow(data) : normalizeRemoteRow({ ...payload, created_at: new Date().toISOString() })),
             name: safeName,
-            mime: sendMime,
-            size: blob.size,
-            blob,
-            timestamp,
-            peerId: targetPeerId
-          });
+            mime: uploadMime,
+            size: uploadBlob.size,
+            blob: uploadBlob
+          };
+
+          // 4. Simpan salinan lokal Blob ke IndexedDB agar hemat loading
+          try {
+            await dbUpsertMessage(localRecord);
+            await refreshStorageUsage();
+          } catch (dbErr) {
+            logSystem(`// peringatan: media terkirim, namun gagal dicache lokal (${dbErr.message})`, 'error');
+          }
+
+          if (token === state.roomToken && state.roomId === roomId) {
+            if (!state.renderedKeys.has(localRecord.remote_id)) {
+              renderMessage(localRecord, true);
+            } else {
+              updateRenderedMediaToCached(localRecord.remote_id, uploadBlob, safeName);
+            }
+          }
         } catch (err) {
           hideTransferProgress();
           logSystem(`// error mengirim media "${safeName}": ${err.message}`, 'error');
         } finally {
-          state.isSendingMedia = false;
+          state.isUploadingMedia = false;
           el.mediaBtn.disabled = false;
         }
       }
 
-      // ==================== EVENT HANDLERS & INIT ====================
+      // ==================== COMMAND HANDLER ====================
+      function handleCommand(rawInput) {
+        const parts = rawInput.trim().split(/\s+/);
+        const cmd = parts[0].toLowerCase();
+
+        switch (cmd) {
+          case '/help':
+            logSystem(
+              `// daftar command terminal ${APP_NAME}:\n` +
+              `//   /help   → menampilkan daftar command yang tersedia\n` +
+              `//   /clear  → membersihkan layar chat sementara (IndexedDB & Supabase aman)\n` +
+              `//   /id     → menampilkan ID Anda (dan room aktif jika terhubung)`,
+              'info'
+            );
+            return true;
+
+          case '/clear':
+            revokeAllObjectUrls();
+            state.renderedKeys.clear();
+            el.chatArea.innerHTML = '';
+            logSystem('// layar chat dibersihkan sementara. cache IndexedDB & data Supabase tetap aman.');
+            return true;
+
+          case '/id':
+            if (state.roomId) {
+              logSystem(`// id anda: ${state.myId} | room aktif: ${state.roomId}`, 'accent');
+            } else {
+              logSystem(`// id anda: ${state.myId}`, 'accent');
+            }
+            return true;
+
+          default:
+            logSystem(`// error: command tidak dikenal "${cmd}". ketik /help untuk daftar command.`, 'error');
+            return true;
+        }
+      }
+
+      // ==================== MODAL & UI EVENTS ====================
+      function autoResizeTextarea() {
+        el.messageInput.style.height = 'auto';
+        el.messageInput.style.height = `${Math.min(el.messageInput.scrollHeight, 120)}px`;
+      }
+
+      function openLightbox(src, alt) {
+        if (!isSafeUrl(src)) return;
+        el.lightboxImg.src = src;
+        el.lightboxImg.alt = alt || 'Pratinjau gambar';
+        el.lightboxModal.classList.add('is-open');
+      }
+
+      function closeLightbox() {
+        el.lightboxModal.classList.remove('is-open');
+        el.lightboxImg.src = '';
+      }
+
+      function openConfirmClearModal() {
+        el.confirmDesc.textContent =
+          `Hapus permanen seluruh cache chat teks dan file media (${formatBytes(state.totalBytes)}) dari IndexedDB lokal browser ini? Data di server Supabase tetap tersimpan.`;
+        el.confirmModal.classList.add('is-open');
+        el.cancelClearBtn.focus();
+      }
+
+      function closeConfirmClearModal() {
+        el.confirmModal.classList.remove('is-open');
+      }
+
+      async function executeClearStorage() {
+        closeConfirmClearModal();
+        try {
+          await dbClearAll();
+          revokeAllObjectUrls();
+          state.renderedKeys.clear();
+          el.chatArea.innerHTML = '';
+          state.totalBytes = 0;
+          el.storageValue.textContent = '0.0 KB';
+          logSystem('// cache IndexedDB lokal telah dihapus dan semua Object URL dicabut. storage direset ke 0.0 KB.', 'accent');
+        } catch (err) {
+          logSystem(`// error: gagal membersihkan storage lokal: ${err.message}`, 'error');
+        }
+      }
+
       async function handleSendAction() {
         const raw = el.messageInput.value;
         const trimmed = raw.trim();
@@ -2486,32 +2272,6 @@
         if (trimmed.startsWith('/')) {
           handleCommand(trimmed);
           return;
-        }
-
-        if (state.conn && !state.approved) {
-          const reply = trimmed.toLowerCase();
-          if (state.connRole === 'incoming') {
-            if (reply === 'yes') {
-              acceptIncomingConnection();
-              return;
-            }
-            if (reply === 'no') {
-              rejectIncomingConnection();
-              return;
-            }
-            logSystem(
-              `// permintaan koneksi dari ${state.conn.peer} belum dijawab. balas "yes" untuk menerima atau "no" untuk menolak.`,
-              'info'
-            );
-            return;
-          }
-          if (state.connRole === 'outgoing') {
-            logSystem(
-              `// menunggu balasan "yes" dari ${state.conn.peer} sebelum dapat mengirim pesan.`,
-              'info'
-            );
-            return;
-          }
         }
 
         await sendTextMessage(trimmed);
@@ -2543,13 +2303,12 @@
 
       function bindEvents() {
         el.copyIdBtn.addEventListener('click', copyMyId);
-        el.acceptBtn.addEventListener('click', acceptIncomingConnection);
-        el.connectBtn.addEventListener('click', connectToPeer);
+        el.connectBtn.addEventListener('click', connectToRoom);
 
         el.peerIdInput.addEventListener('keydown', (e) => {
           if (e.key === 'Enter') {
             e.preventDefault();
-            connectToPeer();
+            connectToRoom();
           }
         });
 
@@ -2620,48 +2379,36 @@
           }
         });
 
-        // Bersihkan Object URL & kunci ID saat tab ditutup
+        // Bersihkan Object URL & subscription saat tab ditutup
         window.addEventListener('beforeunload', () => {
-          clearPromptTimer();
           revokeAllObjectUrls();
-          if (state.conn) {
-            try { state.conn.close(); } catch (_) {}
+          if (state.channel && state.supabase) {
+            try {
+              state.supabase.removeChannel(state.channel);
+            } catch (_) {}
           }
-          if (state.peer) {
-            try { state.peer.destroy(); } catch (_) {}
-          }
-          releasePeerIdLock();
         });
       }
 
       async function bootstrap() {
         bindEvents();
 
-        let initialId = '';
-        try {
-          const resolved = await resolveInitialPeerId();
-          initialId = resolved.id;
-          state.myId = resolved.id;
-          state.isPrimaryId = resolved.isPrimary;
-        } catch (_) {
-          initialId = generateShortId();
-          state.myId = initialId;
-          state.isPrimaryId = false;
-        }
+        state.myId = getOrCreateMyId();
+        el.myPeerId.textContent = state.myId;
+        el.copyIdBtn.disabled = false;
 
         try {
           state.db = await openDatabase();
           await renderBootSummary();
         } catch (err) {
           renderBootBanner();
-          logSystem(`// error IndexedDB: ${err.message} (riwayat tidak akan tersimpan permanen)`, 'error');
+          logSystem(`// error IndexedDB: ${err.message} (cache lokal tidak aktif)`, 'error');
         }
 
-        // Tunggu script deferred PeerJS siap sebelum inisialisasi
-        if (document.readyState === 'complete' || typeof Peer !== 'undefined') {
-          initPeer(initialId);
+        if (document.readyState === 'complete' || (window.supabase && typeof window.supabase.createClient === 'function')) {
+          initSupabase();
         } else {
-          window.addEventListener('load', () => initPeer(initialId), { once: true });
+          window.addEventListener('load', () => initSupabase(), { once: true });
         }
       }
 
