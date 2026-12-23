@@ -258,6 +258,14 @@
       user-select: all;
     }
 
+    .room-bar .peer-online {
+      color: var(--teal);
+    }
+
+    .room-bar .peer-offline {
+      color: var(--red);
+    }
+
     /* ==================== BUTTONS & INPUTS ==================== */
     button,
     input,
@@ -973,16 +981,20 @@
       const IMAGE_JPEG_QUALITY = 0.78;           // Kompresi gambar ke JPEG kualitas 0.78
       const MAX_VIDEO_BYTES = 15 * 1024 * 1024;  // Batas video maksimal 15 MB
       const MAX_OTHER_MEDIA_BYTES = 15 * 1024 * 1024; // Batas GIF/SVG agar upload aman
+      const LEAVE_DEDUPE_MS = 5000;              // Cegah duplikasi notif keluar (broadcast + presence)
 
       const state = {
         supabase: null,
         channel: null,
+        channelSubscribed: false,
         inboxChannel: null,
         outgoingReqChannel: null,
         outgoingRequestId: '',
         outgoingRequestPeer: '',
         pendingRequests: new Map(),
         handledRequestIds: new Set(),
+        recentLeaveNotifs: new Map(),
+        peerOnline: null, // null | true | false
         db: null,
         myId: '',
         peerId: '',
@@ -1468,6 +1480,23 @@
         el.chatArea.scrollTop = el.chatArea.scrollHeight;
       }
 
+      function updateRoomPeerLabel() {
+        el.roomPeerLabel.classList.remove('peer-online', 'peer-offline');
+        if (!state.peerId) {
+          el.roomPeerLabel.textContent = 'peer: -';
+          return;
+        }
+        if (state.peerOnline === true) {
+          el.roomPeerLabel.textContent = `peer: ${state.peerId} (online)`;
+          el.roomPeerLabel.classList.add('peer-online');
+        } else if (state.peerOnline === false) {
+          el.roomPeerLabel.textContent = `peer: ${state.peerId} (keluar/offline)`;
+          el.roomPeerLabel.classList.add('peer-offline');
+        } else {
+          el.roomPeerLabel.textContent = `peer: ${state.peerId}`;
+        }
+      }
+
       function setStatus(newStatus, customLabel = '') {
         state.status = newStatus;
         el.statusBadge.dataset.state = newStatus;
@@ -1479,20 +1508,22 @@
           el.peerIdInput.disabled = true;
           el.roomBar.hidden = false;
           el.roomIdLabel.textContent = state.roomId || '-';
-          el.roomPeerLabel.textContent = `peer: ${state.peerId || '-'}`;
+          updateRoomPeerLabel();
         } else if (newStatus === 'connecting') {
           el.connectBtn.textContent = 'cancel';
           el.connectBtn.disabled = false;
           el.peerIdInput.disabled = true;
           el.roomBar.hidden = !state.roomId;
           el.roomIdLabel.textContent = state.roomId || '-';
-          el.roomPeerLabel.textContent = `peer: ${state.peerId || '-'}`;
+          updateRoomPeerLabel();
         } else {
           el.connectBtn.textContent = 'connect';
           el.connectBtn.disabled = false;
           el.peerIdInput.disabled = false;
           if (!state.roomId) {
             el.roomBar.hidden = true;
+          } else {
+            updateRoomPeerLabel();
           }
         }
       }
@@ -1818,10 +1849,72 @@
         return true;
       }
 
-      async function unsubscribeCurrentChannel() {
+      function notifyPeerLeft(leftId, reason = 'disconnected') {
+        if (!leftId || leftId === state.myId) return;
+        const now = Date.now();
+        const prev = state.recentLeaveNotifs.get(leftId) || 0;
+        if (now - prev < LEAVE_DEDUPE_MS) return;
+        state.recentLeaveNotifs.set(leftId, now);
+
+        if (leftId === state.peerId) {
+          state.peerOnline = false;
+          updateRoomPeerLabel();
+        }
+
+        if (reason === 'left') {
+          logSystem(`// ${leftId} keluar dari room.`, 'error');
+        } else {
+          logSystem(`// ${leftId} terputus atau keluar dari room.`, 'error');
+        }
+      }
+
+      function notifyPeerJoined(joinedId, fromSync = false) {
+        if (!joinedId || joinedId === state.myId) return;
+        state.recentLeaveNotifs.delete(joinedId);
+        const wasOnline = state.peerOnline === true;
+        if (joinedId === state.peerId) {
+          state.peerOnline = true;
+          updateRoomPeerLabel();
+        }
+        if (!fromSync && !wasOnline && joinedId === state.peerId) {
+          logSystem(`// ${joinedId} bergabung ke room.`, 'accent');
+        }
+      }
+
+      async function unsubscribeCurrentChannel(sendLeaveNotice = true) {
         const oldChannel = state.channel;
+        const wasSubscribed = state.channelSubscribed;
+        const prevRoom = state.roomId;
         state.channel = null;
+        state.channelSubscribed = false;
+
         if (oldChannel && state.supabase) {
+          if (sendLeaveNotice && wasSubscribed) {
+            try {
+              const notifyPromise = Promise.allSettled([
+                typeof oldChannel.send === 'function'
+                  ? oldChannel.send({
+                      type: 'broadcast',
+                      event: 'peer-left',
+                      payload: {
+                        user_id: state.myId,
+                        room_id: prevRoom,
+                        timestamp: Date.now()
+                      }
+                    })
+                  : Promise.resolve(),
+                typeof oldChannel.untrack === 'function'
+                  ? oldChannel.untrack()
+                  : Promise.resolve()
+              ]);
+              await Promise.race([
+                notifyPromise,
+                new Promise((resolve) => setTimeout(resolve, 150))
+              ]);
+            } catch (_) {
+              // abaikan
+            }
+          }
           try {
             await state.supabase.removeChannel(oldChannel);
           } catch (_) {
@@ -1844,13 +1937,15 @@
         }
       }
 
-      async function disconnectRoom(showLog = true) {
+      async function disconnectRoom(showLog = true, sendLeaveNotice = true) {
         const prevRoom = state.roomId;
         state.roomToken += 1;
         await unsubscribeOutgoingRequestChannel();
-        await unsubscribeCurrentChannel();
+        await unsubscribeCurrentChannel(sendLeaveNotice);
         state.roomId = '';
         state.peerId = '';
+        state.peerOnline = null;
+        state.recentLeaveNotifs.clear();
         state.renderedKeys.clear();
         hideTransferProgress();
         setStatus('offline');
@@ -2041,7 +2136,7 @@
           logSystem(`// ${peerId} menerima koneksi. siap chat!`, 'accent');
         } else if (row.status === 'declined') {
           await unsubscribeOutgoingRequestChannel();
-          await disconnectRoom(false);
+          await disconnectRoom(false, false);
           logSystem(`// ${peerId} menolak permintaan koneksi.`, 'error');
         }
       }
@@ -2136,6 +2231,8 @@
 
         state.peerId = targetPeerId;
         state.roomId = roomId;
+        state.peerOnline = null;
+        state.recentLeaveNotifs.clear();
         state.renderedKeys.clear();
         setStatus('connecting', 'connecting');
 
@@ -2231,9 +2328,14 @@
 
         rerenderPendingRequests();
 
-        // 3. Aktifkan subscription Supabase Realtime (postgres_changes INSERT)
+        // 3. Aktifkan subscription Supabase Realtime (messages + presence + broadcast leave)
         const channel = state.supabase
-          .channel(`room:${roomId}:${token}`)
+          .channel(`room:${roomId}`, {
+            config: {
+              broadcast: { self: false },
+              presence: { key: state.myId }
+            }
+          })
           .on(
             'postgres_changes',
             {
@@ -2248,19 +2350,62 @@
               }
             }
           )
-          .subscribe((subStatus, err) => {
+          .on('broadcast', { event: 'peer-left' }, (msg) => {
+            if (token !== state.roomToken || state.channel !== channel) return;
+            const leftId = msg && msg.payload && msg.payload.user_id ? String(msg.payload.user_id) : '';
+            notifyPeerLeft(leftId, 'left');
+          })
+          .on('presence', { event: 'sync' }, () => {
+            if (token !== state.roomToken || state.channel !== channel) return;
+            if (typeof channel.presenceState !== 'function') return;
+            const ps = channel.presenceState() || {};
+            const peerEntries = ps[targetPeerId];
+            if (Array.isArray(peerEntries) && peerEntries.length > 0) {
+              notifyPeerJoined(targetPeerId, true);
+            }
+          })
+          .on('presence', { event: 'join' }, (info) => {
+            if (token !== state.roomToken || state.channel !== channel) return;
+            const key = info && info.key ? String(info.key) : '';
+            if (!key || key === state.myId) return;
+            notifyPeerJoined(key, false);
+          })
+          .on('presence', { event: 'leave' }, (info) => {
+            if (token !== state.roomToken || state.channel !== channel) return;
+            const key = info && info.key ? String(info.key) : '';
+            if (!key || key === state.myId) return;
+            if (typeof channel.presenceState === 'function') {
+              const ps = channel.presenceState() || {};
+              if (Array.isArray(ps[key]) && ps[key].length > 0) {
+                return;
+              }
+            }
+            notifyPeerLeft(key, 'disconnected');
+          })
+          .subscribe(async (subStatus, err) => {
             if (token !== state.roomToken || state.channel !== channel) return;
 
             if (subStatus === 'SUBSCRIBED') {
+              state.channelSubscribed = true;
               setStatus('connected', 'connected');
               logSystem(`// realtime aktif di room ${roomId}`, 'accent');
               el.messageInput.focus();
+              if (typeof channel.track === 'function') {
+                try {
+                  await channel.track({ user_id: state.myId, joined_at: new Date().toISOString() });
+                } catch (_) {
+                  // abaikan jika presence tidak tersedia
+                }
+              }
             } else if (subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT') {
+              state.channelSubscribed = false;
               setStatus('disconnected', 'disconnected');
               const detail = err && err.message ? ` (${err.message})` : '';
-              logSystem(`// error: subscription realtime gagal [${subStatus}]${detail}`, 'error');
+              logSystem(`// error: koneksi realtime room terputus [${subStatus}]${detail}`, 'error');
             } else if (subStatus === 'CLOSED') {
+              state.channelSubscribed = false;
               setStatus('disconnected', 'offline');
+              logSystem(`// koneksi realtime ke room ${roomId} terputus.`, 'error');
             }
           });
 
@@ -2733,11 +2878,41 @@
           }
         });
 
-        // Bersihkan Object URL & semua subscription saat tab ditutup
+        // Pantau status jaringan lokal browser
+        window.addEventListener('offline', () => {
+          if (state.roomId && state.status !== 'offline') {
+            setStatus('disconnected', 'offline');
+          }
+          logSystem('// koneksi internet Anda terputus.', 'error');
+        });
+
+        window.addEventListener('online', () => {
+          logSystem('// koneksi internet kembali aktif.', 'info');
+        });
+
+        // Bersihkan Object URL, beri tahu peer, & hapus semua subscription saat tab ditutup
         window.addEventListener('beforeunload', () => {
           revokeAllObjectUrls();
           if (state.supabase) {
             if (state.channel) {
+              if (state.channelSubscribed) {
+                try {
+                  if (typeof state.channel.send === 'function') {
+                    state.channel.send({
+                      type: 'broadcast',
+                      event: 'peer-left',
+                      payload: {
+                        user_id: state.myId,
+                        room_id: state.roomId,
+                        timestamp: Date.now()
+                      }
+                    });
+                  }
+                } catch (_) {}
+                try {
+                  if (typeof state.channel.untrack === 'function') state.channel.untrack();
+                } catch (_) {}
+              }
               try { state.supabase.removeChannel(state.channel); } catch (_) {}
             }
             if (state.inboxChannel) {
