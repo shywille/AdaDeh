@@ -2134,6 +2134,7 @@
         setStatus('offline');
         if (showLog && prevRoom) {
           logSystem(`// keluar dari room ${prevRoom}.`);
+          rerenderPendingRequests();
         }
       }
 
@@ -2276,6 +2277,27 @@
         scrollToBottom();
       }
 
+      function clearNotificationsFromPeer(peerId) {
+        if (!peerId) return;
+        let dismissedChanged = false;
+        for (const [reqId, req] of state.missedRequests.entries()) {
+          if (req && req.from_id === peerId) {
+            state.missedRequests.delete(reqId);
+            state.dismissedMissedIds.add(reqId);
+            dismissedChanged = true;
+          }
+        }
+        if (dismissedChanged) {
+          saveDismissedMissedIds();
+        }
+        for (const [reqId, req] of state.pendingRequests.entries()) {
+          if (req && req.from_id === peerId) {
+            state.pendingRequests.delete(reqId);
+            state.handledRequestIds.add(reqId);
+          }
+        }
+      }
+
       function handleIncomingConnectRequest(req) {
         if (!req || req.id === undefined || req.id === null) return;
         if (!req.from_id || req.from_id === state.myId) return;
@@ -2287,12 +2309,17 @@
           if (!state.missedRequests.has(reqId)) {
             state.missedRequests.set(reqId, req);
           }
-          renderMissedRequestCard(req);
+          // Jangan tampilkan notif missed di dalam room yang sedang aktif
+          if (!state.roomId) {
+            renderMissedRequestCard(req);
+          }
           return;
         }
 
         if (req.status !== 'pending') return;
         if (state.handledRequestIds.has(reqId)) return;
+        // Abaikan request pending duplikat dari peer yang sudah terhubung di room aktif
+        if (state.roomId && req.from_id === state.peerId) return;
 
         if (!state.pendingRequests.has(reqId)) {
           state.pendingRequests.set(reqId, req);
@@ -2611,6 +2638,7 @@
         state.peerOnline = null;
         state.recentLeaveNotifs.clear();
         state.renderedKeys.clear();
+        clearNotificationsFromPeer(targetPeerId);
         setStatus('connecting', 'connecting');
 
         el.chatArea.innerHTML = '';
@@ -2702,8 +2730,6 @@
         }
 
         if (token !== state.roomToken) return false;
-
-        rerenderPendingRequests();
 
         // 3. Aktifkan subscription Supabase Realtime (messages + presence + broadcast leave)
         const channel = state.supabase
@@ -3315,7 +3341,7 @@
             state.renderedKeys.clear();
             el.chatArea.innerHTML = '';
             renderBootBanner();
-            rerenderPendingRequests();
+            if (!state.roomId) rerenderPendingRequests();
           }
 
           logSystem(
@@ -3337,7 +3363,7 @@
           state.totalBytes = 0;
           el.storageValue.textContent = '0.0 KB';
           renderBootBanner();
-          rerenderPendingRequests();
+          if (!state.roomId) rerenderPendingRequests();
           logSystem('// semua cache IndexedDB lokal telah dihapus dan semua Object URL dicabut. storage direset ke 0.0 KB.', 'accent');
         } catch (err) {
           logSystem(`// error: gagal membersihkan storage lokal: ${err.message}`, 'error');
