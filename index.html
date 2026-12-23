@@ -731,12 +731,80 @@
     .modal-desc {
       color: var(--text);
       font-size: 12.5px;
-      margin: 0 0 14px 0;
+      margin: 0 0 12px 0;
       line-height: 1.55;
+    }
+
+    .clear-target-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 220px;
+      overflow-y: auto;
+      margin: 0 0 14px 0;
+      padding: 6px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+
+    .clear-target-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      border: 1px solid #1e2424;
+      border-radius: var(--radius);
+      cursor: pointer;
+      font-size: 12px;
+      transition: background-color 0.12s ease, border-color 0.12s ease;
+    }
+
+    .clear-target-item:hover {
+      background: var(--bg-hover);
+      border-color: var(--border);
+    }
+
+    .clear-target-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .clear-target-check {
+      accent-color: var(--teal);
+      margin: 0;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .clear-target-name {
+      color: var(--cyan);
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .clear-target-meta {
+      color: var(--muted);
+      font-size: 11px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .clear-empty {
+      color: var(--muted);
+      font-size: 12px;
+      padding: 8px 6px;
+      text-align: center;
     }
 
     .modal-actions {
       display: flex;
+      flex-wrap: wrap;
       justify-content: flex-end;
       gap: 8px;
     }
@@ -896,7 +964,7 @@
     <!-- Indikator room aktif -->
     <div class="room-bar" id="roomBar" hidden>
       <span>room: <code id="roomIdLabel">-</code></span>
-      <span id="roomPeerLabel">peer: -</span>
+      <span id="roomPeerLabel">status: -</span>
     </div>
 
     <!-- Area chat (scrollable) -->
@@ -944,11 +1012,13 @@
     <div class="modal-box">
       <h2 class="modal-title" id="confirmTitle">// konfirmasi: clear storage</h2>
       <p class="modal-desc" id="confirmDesc">
-        Hapus permanen seluruh cache chat teks dan file media dari IndexedDB lokal browser ini? Data di server Supabase tidak terhapus.
+        Pilih cache chat user yang ingin dihapus dari IndexedDB lokal browser ini. Data di server Supabase tidak terhapus.
       </p>
+      <div class="clear-target-list" id="clearTargetList" role="group" aria-label="Pilih chat user untuk dihapus"></div>
       <div class="modal-actions">
         <button type="button" class="term-btn" id="cancelClearBtn">batal</button>
-        <button type="button" class="term-btn term-btn-danger" id="confirmClearBtn">hapus lokal</button>
+        <button type="button" class="term-btn term-btn-danger" id="confirmClearSelectedBtn" disabled>hapus terpilih</button>
+        <button type="button" class="term-btn term-btn-danger" id="confirmClearBtn">hapus semua</button>
       </div>
     </div>
   </div>
@@ -1007,6 +1077,8 @@
         renderedKeys: new Set(),
         cachingKeys: new Set(),
         activeObjectUrls: new Set(),
+        clearStorageGroups: new Map(),
+        selectedClearPeers: new Set(),
         isUploadingMedia: false,
         totalBytes: 0,
         textEncoder: new TextEncoder()
@@ -1036,7 +1108,9 @@
         sendBtn: document.getElementById('sendBtn'),
         confirmModal: document.getElementById('confirmModal'),
         confirmDesc: document.getElementById('confirmDesc'),
+        clearTargetList: document.getElementById('clearTargetList'),
         cancelClearBtn: document.getElementById('cancelClearBtn'),
+        confirmClearSelectedBtn: document.getElementById('confirmClearSelectedBtn'),
         confirmClearBtn: document.getElementById('confirmClearBtn'),
         lightboxModal: document.getElementById('lightboxModal'),
         lightboxImg: document.getElementById('lightboxImg'),
@@ -1085,6 +1159,25 @@
 
       function buildRoomId(idA, idB) {
         return [idA, idB].sort().join('_');
+      }
+
+      function getPeerIdFromRoomId(roomId, myId) {
+        if (!roomId || typeof roomId !== 'string') return '';
+        if (myId && roomId.startsWith(`${myId}_`)) {
+          return roomId.slice(myId.length + 1);
+        }
+        if (myId && roomId.endsWith(`_${myId}`)) {
+          return roomId.slice(0, -(myId.length + 1));
+        }
+        return roomId;
+      }
+
+      function getPeerIdFromRecord(rec, myId) {
+        if (!rec) return 'unknown';
+        if (rec.sender_id && rec.sender_id !== myId) return String(rec.sender_id);
+        if (rec.room_id) return getPeerIdFromRoomId(String(rec.room_id), myId);
+        if (rec.peerId) return String(rec.peerId);
+        return 'unknown';
       }
 
       function generateShortUid() {
@@ -1450,6 +1543,27 @@
         });
       }
 
+      function dbDeleteBySeqs(seqs) {
+        return new Promise((resolve, reject) => {
+          if (!state.db) {
+            reject(new Error('IndexedDB belum siap.'));
+            return;
+          }
+          const list = Array.isArray(seqs) ? seqs.filter((s) => s !== undefined && s !== null) : [];
+          if (list.length === 0) {
+            resolve(0);
+            return;
+          }
+          const tx = state.db.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+          for (const seq of list) {
+            store.delete(seq);
+          }
+          tx.oncomplete = () => resolve(list.length);
+          tx.onerror = () => reject(tx.error || new Error('Gagal menghapus cache chat terpilih.'));
+        });
+      }
+
       function dbClearAll() {
         return new Promise((resolve, reject) => {
           if (!state.db) {
@@ -1486,17 +1600,17 @@
       function updateRoomPeerLabel() {
         el.roomPeerLabel.classList.remove('peer-online', 'peer-offline');
         if (!state.peerId) {
-          el.roomPeerLabel.textContent = 'peer: -';
+          el.roomPeerLabel.textContent = 'status: -';
           return;
         }
         if (state.peerOnline === true) {
-          el.roomPeerLabel.textContent = `peer: ${state.peerId} (online)`;
+          el.roomPeerLabel.textContent = 'online';
           el.roomPeerLabel.classList.add('peer-online');
         } else if (state.peerOnline === false) {
-          el.roomPeerLabel.textContent = `peer: ${state.peerId} (offline)`;
+          el.roomPeerLabel.textContent = 'offline';
           el.roomPeerLabel.classList.add('peer-offline');
         } else {
-          el.roomPeerLabel.textContent = `peer: ${state.peerId}`;
+          el.roomPeerLabel.textContent = 'menghubungkan...';
         }
       }
 
@@ -1510,14 +1624,14 @@
           el.connectBtn.disabled = false;
           el.peerIdInput.disabled = true;
           el.roomBar.hidden = false;
-          el.roomIdLabel.textContent = state.roomId || '-';
+          el.roomIdLabel.textContent = state.peerId || '-';
           updateRoomPeerLabel();
         } else if (newStatus === 'connecting') {
           el.connectBtn.textContent = 'cancel';
           el.connectBtn.disabled = false;
           el.peerIdInput.disabled = true;
           el.roomBar.hidden = !state.roomId;
-          el.roomIdLabel.textContent = state.roomId || '-';
+          el.roomIdLabel.textContent = state.peerId || '-';
           updateRoomPeerLabel();
         } else {
           el.connectBtn.textContent = 'connect';
@@ -1526,6 +1640,7 @@
           if (!state.roomId) {
             el.roomBar.hidden = true;
           } else {
+            el.roomIdLabel.textContent = state.peerId || '-';
             updateRoomPeerLabel();
           }
         }
@@ -1600,25 +1715,26 @@
         try {
           const all = await dbGetAllMessages();
           let total = 0;
-          const roomCounts = new Map();
+          const userCounts = new Map();
 
           for (const rec of all) {
             total += calcRecordBytes(rec);
-            if (rec && rec.room_id) {
-              roomCounts.set(rec.room_id, (roomCounts.get(rec.room_id) || 0) + 1);
+            if (rec && (rec.room_id || rec.peerId || rec.sender_id)) {
+              const peerName = getPeerIdFromRecord(rec, state.myId);
+              userCounts.set(peerName, (userCounts.get(peerName) || 0) + 1);
             }
           }
 
           state.totalBytes = total;
           el.storageValue.textContent = formatBytes(total);
 
-          if (roomCounts.size > 0) {
-            const preview = Array.from(roomCounts.entries())
+          if (userCounts.size > 0) {
+            const preview = Array.from(userCounts.entries())
               .slice(0, 4)
-              .map(([rid, count]) => `${rid}: ${count}`)
+              .map(([uid, count]) => `${uid}: ${count}`)
               .join(', ');
             logSystem(
-              `// cache lokal siap: ${all.length} pesan di ${roomCounts.size} room (${preview}${roomCounts.size > 4 ? ', ...' : ''}).`,
+              `// cache lokal siap: ${all.length} pesan dengan ${userCounts.size} user (${preview}${userCounts.size > 4 ? ', ...' : ''}).`,
               'info'
             );
           }
@@ -1943,7 +2059,7 @@
       }
 
       async function disconnectRoom(showLog = true, sendLeaveNotice = true) {
-        const prevRoom = state.roomId;
+        const prevRoom = state.peerId || state.roomId;
         state.roomToken += 1;
         state.waitingApproval = false;
         state.pendingTargetPeerId = '';
@@ -2262,7 +2378,7 @@
         if (options.initialLog) {
           logSystem(options.initialLog, options.initialLogVariant || 'info');
         } else {
-          logSystem(`// masuk ke room ${roomId} (peer: ${targetPeerId})...`, 'info');
+          logSystem(`// masuk ke room ${targetPeerId}...`, 'info');
         }
 
         // 1. Ambil 50 pesan terbaru dari Supabase
@@ -2309,7 +2425,7 @@
 
         if (!fetchFailed) {
           if (remoteRecords.length > 0) {
-            logSystem(`// memuat ${remoteRecords.length} pesan terbaru dari room ${roomId}...`, 'info');
+            logSystem(`// memuat ${remoteRecords.length} pesan terbaru dengan ${targetPeerId}...`, 'info');
             for (const rec of remoteRecords) {
               const local = cacheByRemoteId.get(rec.remote_id);
               const toRender = local
@@ -2334,7 +2450,7 @@
             scrollToBottom();
             await refreshStorageUsage();
           } else {
-            logSystem(`// belum ada riwayat pesan di room ${roomId}.`);
+            logSystem(`// belum ada riwayat pesan dengan ${targetPeerId}.`);
           }
         } else if (cachedRows.length > 0) {
           logSystem(`// menampilkan ${cachedRows.length} pesan dari cache IndexedDB lokal.`, 'info');
@@ -2408,7 +2524,7 @@
             if (subStatus === 'SUBSCRIBED') {
               state.channelSubscribed = true;
               setStatus('connected', 'connected');
-              logSystem(`// realtime aktif di room ${roomId}`, 'accent');
+              logSystem(`// realtime aktif di room ${targetPeerId}`, 'accent');
               el.messageInput.focus();
               if (typeof channel.track === 'function') {
                 try {
@@ -2427,7 +2543,7 @@
               state.channelSubscribed = false;
               state.peerOnline = false;
               setStatus('disconnected', 'offline');
-              logSystem(`// koneksi realtime ke room ${roomId} terputus.`, 'error');
+              logSystem(`// koneksi realtime ke room ${targetPeerId} terputus.`, 'error');
             }
           });
 
@@ -2747,8 +2863,8 @@
             return true;
 
           case '/id':
-            if (state.roomId) {
-              logSystem(`// id anda: ${state.myId} | room aktif: ${state.roomId}`, 'accent');
+            if (state.peerId && state.roomId) {
+              logSystem(`// id anda: ${state.myId} | room aktif: ${state.peerId}`, 'accent');
             } else {
               logSystem(`// id anda: ${state.myId}`, 'accent');
             }
@@ -2778,15 +2894,158 @@
         el.lightboxImg.src = '';
       }
 
-      function openConfirmClearModal() {
+      function updateClearSelectedBtn() {
+        let selectedBytes = 0;
+        let selectedCount = 0;
+        for (const peerId of state.selectedClearPeers) {
+          const group = state.clearStorageGroups.get(peerId);
+          if (group) {
+            selectedBytes += group.bytes;
+            selectedCount += 1;
+          }
+        }
+        if (selectedCount === 0) {
+          el.confirmClearSelectedBtn.disabled = true;
+          el.confirmClearSelectedBtn.textContent = 'hapus terpilih';
+        } else {
+          el.confirmClearSelectedBtn.disabled = false;
+          el.confirmClearSelectedBtn.textContent = `hapus terpilih (${formatBytes(selectedBytes)})`;
+        }
+      }
+
+      async function openConfirmClearModal() {
+        state.clearStorageGroups.clear();
+        state.selectedClearPeers.clear();
+        el.clearTargetList.innerHTML = '';
+
+        let all = [];
+        try {
+          all = await dbGetAllMessages();
+        } catch (err) {
+          logSystem(`// error membaca daftar storage lokal: ${err.message}`, 'error');
+        }
+
+        let totalBytes = 0;
+        for (const rec of all) {
+          const peerName = getPeerIdFromRecord(rec, state.myId);
+          const bytes = calcRecordBytes(rec);
+          totalBytes += bytes;
+
+          if (!state.clearStorageGroups.has(peerName)) {
+            state.clearStorageGroups.set(peerName, {
+              peerId: peerName,
+              seqs: [],
+              count: 0,
+              bytes: 0,
+              roomIds: new Set()
+            });
+          }
+          const group = state.clearStorageGroups.get(peerName);
+          if (rec.seq !== undefined && rec.seq !== null) {
+            group.seqs.push(rec.seq);
+          }
+          group.count += 1;
+          group.bytes += bytes;
+          if (rec.room_id) group.roomIds.add(rec.room_id);
+        }
+
+        state.totalBytes = totalBytes;
+        el.storageValue.textContent = formatBytes(totalBytes);
+
         el.confirmDesc.textContent =
-          `Hapus permanen seluruh cache chat teks dan file media (${formatBytes(state.totalBytes)}) dari IndexedDB lokal browser ini? Data di server Supabase tetap tersimpan.`;
+          `Pilih cache chat user yang ingin dihapus dari IndexedDB lokal (${formatBytes(totalBytes)}). Data di server Supabase tidak terhapus.`;
+
+        const sortedGroups = Array.from(state.clearStorageGroups.values())
+          .sort((a, b) => b.bytes - a.bytes || a.peerId.localeCompare(b.peerId));
+
+        if (sortedGroups.length === 0) {
+          const emptyEl = document.createElement('div');
+          emptyEl.className = 'clear-empty';
+          emptyEl.textContent = '// tidak ada cache chat lokal tersimpan.';
+          el.clearTargetList.appendChild(emptyEl);
+          el.confirmClearBtn.disabled = true;
+        } else {
+          el.confirmClearBtn.disabled = false;
+          for (const group of sortedGroups) {
+            const label = document.createElement('label');
+            label.className = 'clear-target-item';
+
+            const left = document.createElement('span');
+            left.className = 'clear-target-left';
+
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.className = 'clear-target-check';
+            checkbox.value = group.peerId;
+            checkbox.addEventListener('change', () => {
+              if (checkbox.checked) {
+                state.selectedClearPeers.add(group.peerId);
+              } else {
+                state.selectedClearPeers.delete(group.peerId);
+              }
+              updateClearSelectedBtn();
+            });
+
+            const nameEl = document.createElement('span');
+            nameEl.className = 'clear-target-name';
+            nameEl.textContent = group.peerId;
+
+            const metaEl = document.createElement('span');
+            metaEl.className = 'clear-target-meta';
+            metaEl.textContent = `${group.count} pesan · ${formatBytes(group.bytes)}`;
+
+            left.appendChild(checkbox);
+            left.appendChild(nameEl);
+            label.appendChild(left);
+            label.appendChild(metaEl);
+            el.clearTargetList.appendChild(label);
+          }
+        }
+
+        updateClearSelectedBtn();
         el.confirmModal.classList.add('is-open');
         el.cancelClearBtn.focus();
       }
 
       function closeConfirmClearModal() {
         el.confirmModal.classList.remove('is-open');
+      }
+
+      async function executeClearSelectedStorage() {
+        const selectedPeers = Array.from(state.selectedClearPeers);
+        if (selectedPeers.length === 0) return;
+
+        const seqsToDelete = [];
+        let clearedActiveRoom = false;
+        for (const peerId of selectedPeers) {
+          const group = state.clearStorageGroups.get(peerId);
+          if (!group) continue;
+          seqsToDelete.push(...group.seqs);
+          if (peerId === state.peerId || (state.roomId && group.roomIds.has(state.roomId))) {
+            clearedActiveRoom = true;
+          }
+        }
+
+        closeConfirmClearModal();
+        try {
+          await dbDeleteBySeqs(seqsToDelete);
+          await refreshStorageUsage();
+
+          if (clearedActiveRoom) {
+            revokeAllObjectUrls();
+            state.renderedKeys.clear();
+            el.chatArea.innerHTML = '';
+            renderBootBanner();
+            rerenderPendingRequests();
+          }
+
+          logSystem(
+            `// cache chat lokal dengan ${selectedPeers.join(', ')} telah dihapus (${seqsToDelete.length} pesan). sisa storage: ${formatBytes(state.totalBytes)}.`,
+            'accent'
+          );
+        } catch (err) {
+          logSystem(`// error: gagal menghapus cache terpilih: ${err.message}`, 'error');
+        }
       }
 
       async function executeClearStorage() {
@@ -2798,7 +3057,9 @@
           el.chatArea.innerHTML = '';
           state.totalBytes = 0;
           el.storageValue.textContent = '0.0 KB';
-          logSystem('// cache IndexedDB lokal telah dihapus dan semua Object URL dicabut. storage direset ke 0.0 KB.', 'accent');
+          renderBootBanner();
+          rerenderPendingRequests();
+          logSystem('// semua cache IndexedDB lokal telah dihapus dan semua Object URL dicabut. storage direset ke 0.0 KB.', 'accent');
         } catch (err) {
           logSystem(`// error: gagal membersihkan storage lokal: ${err.message}`, 'error');
         }
@@ -2903,6 +3164,7 @@
         // Storage clear confirmation modal
         el.clearStorageBtn.addEventListener('click', openConfirmClearModal);
         el.cancelClearBtn.addEventListener('click', closeConfirmClearModal);
+        el.confirmClearSelectedBtn.addEventListener('click', executeClearSelectedStorage);
         el.confirmClearBtn.addEventListener('click', executeClearStorage);
         el.confirmModal.addEventListener('click', (e) => {
           if (e.target === el.confirmModal) closeConfirmClearModal();
