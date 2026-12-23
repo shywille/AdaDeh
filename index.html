@@ -442,6 +442,63 @@
       color: var(--cyan);
     }
 
+    /* Connect request notification (Yes / No) */
+    .connect-req-card {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      padding: 7px 10px;
+      margin: 2px 0;
+      background-color: #0e1416;
+      border: 1px solid #253d54;
+      border-left: 2px solid var(--cyan);
+      border-radius: 0 var(--radius) var(--radius) 0;
+      font-size: 12.5px;
+      color: var(--cyan);
+    }
+
+    .connect-req-card[hidden] {
+      display: none;
+    }
+
+    .connect-req-text {
+      min-width: 0;
+      word-break: break-word;
+    }
+
+    .connect-req-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .term-btn-yes {
+      background: #102420;
+      border-color: #25574d;
+      color: var(--teal);
+      font-weight: 600;
+      padding: 3px 9px;
+    }
+    .term-btn-yes:hover:not(:disabled) {
+      background: #17352f;
+      border-color: var(--teal);
+    }
+
+    .term-btn-no {
+      background: transparent;
+      border-color: #4a2020;
+      color: var(--red);
+      font-weight: 600;
+      padding: 3px 9px;
+    }
+    .term-btn-no:hover:not(:disabled) {
+      background: #1c1010;
+      border-color: var(--red);
+    }
+
     .msg-body {
       min-width: 0;
       flex: 1 1 auto;
@@ -903,6 +960,7 @@
       const SUPABASE_URL = 'https://wndjhhkkaytrwknabets.supabase.co';
       const SUPABASE_KEY = 'sb_publishable_QJOfG77Nsrc36djz99P3aw_wCVgtvaq';
       const MESSAGES_TABLE = 'messages';
+      const CONNECT_REQUESTS_TABLE = 'connect_requests';
       const STORAGE_BUCKET = 'chat-media';
 
       const DB_NAME = 'AdaDehDB';
@@ -919,6 +977,12 @@
       const state = {
         supabase: null,
         channel: null,
+        inboxChannel: null,
+        outgoingReqChannel: null,
+        outgoingRequestId: '',
+        outgoingRequestPeer: '',
+        pendingRequests: new Map(),
+        handledRequestIds: new Set(),
         db: null,
         myId: '',
         peerId: '',
@@ -1766,9 +1830,24 @@
         }
       }
 
+      async function unsubscribeOutgoingRequestChannel() {
+        const oldReqChannel = state.outgoingReqChannel;
+        state.outgoingReqChannel = null;
+        state.outgoingRequestId = '';
+        state.outgoingRequestPeer = '';
+        if (oldReqChannel && state.supabase) {
+          try {
+            await state.supabase.removeChannel(oldReqChannel);
+          } catch (_) {
+            // abaikan
+          }
+        }
+      }
+
       async function disconnectRoom(showLog = true) {
         const prevRoom = state.roomId;
         state.roomToken += 1;
+        await unsubscribeOutgoingRequestChannel();
         await unsubscribeCurrentChannel();
         state.roomId = '';
         state.peerId = '';
@@ -1778,6 +1857,235 @@
         if (showLog && prevRoom) {
           logSystem(`// keluar dari room ${prevRoom}.`);
         }
+      }
+
+      // ==================== CONNECT REQUESTS (INBOX + YES/NO) ====================
+      function removeRequestCard(cardEl) {
+        if (!cardEl) return;
+        cardEl.hidden = true;
+        if (typeof cardEl.remove === 'function') {
+          cardEl.remove();
+        } else if (cardEl.parentNode && typeof cardEl.parentNode.removeChild === 'function') {
+          cardEl.parentNode.removeChild(cardEl);
+        }
+      }
+
+      async function respondToConnectRequest(req, accepted, cardEl, yesBtn, noBtn) {
+        const reqId = String(req.id);
+        if (state.handledRequestIds.has(reqId)) return;
+
+        yesBtn.disabled = true;
+        noBtn.disabled = true;
+
+        const nextStatus = accepted ? 'accepted' : 'declined';
+        try {
+          const { error } = await state.supabase
+            .from(CONNECT_REQUESTS_TABLE)
+            .update({ status: nextStatus })
+            .eq('id', req.id);
+
+          if (error) {
+            yesBtn.disabled = false;
+            noBtn.disabled = false;
+            logSystem(
+              `// error ${accepted ? 'menerima' : 'menolak'} permintaan dari ${req.from_id}: ${error.message}`,
+              'error'
+            );
+            return;
+          }
+
+          state.pendingRequests.delete(reqId);
+          state.handledRequestIds.add(reqId);
+          removeRequestCard(cardEl);
+
+          if (accepted) {
+            el.peerIdInput.value = req.from_id;
+            await enterRoom(req.from_id, {
+              explicitRoomId: req.room_id || buildRoomId(state.myId, req.from_id),
+              initialLog: `// terhubung dengan ${req.from_id}`,
+              initialLogVariant: 'accent'
+            });
+          } else {
+            logSystem(`// permintaan dari ${req.from_id} ditolak`, 'error');
+          }
+        } catch (err) {
+          yesBtn.disabled = false;
+          noBtn.disabled = false;
+          logSystem(
+            `// error memproses permintaan dari ${req.from_id}: ${err.message}`,
+            'error'
+          );
+        }
+      }
+
+      function renderIncomingRequestCard(req) {
+        const reqId = String(req.id);
+        const existingCard = el.chatArea.querySelector(`[data-req-id="${reqId}"]`);
+        if (existingCard) return;
+
+        const card = document.createElement('div');
+        card.className = 'log-entry connect-req-card';
+        card.dataset.reqId = reqId;
+
+        const textEl = document.createElement('span');
+        textEl.className = 'connect-req-text';
+        textEl.textContent = `// permintaan chat masuk dari ${req.from_id}`;
+
+        const actionsEl = document.createElement('div');
+        actionsEl.className = 'connect-req-actions';
+
+        const yesBtn = document.createElement('button');
+        yesBtn.type = 'button';
+        yesBtn.className = 'term-btn term-btn-yes';
+        yesBtn.textContent = '[YES]';
+
+        const noBtn = document.createElement('button');
+        noBtn.type = 'button';
+        noBtn.className = 'term-btn term-btn-no';
+        noBtn.textContent = '[NO]';
+
+        yesBtn.addEventListener('click', () => {
+          respondToConnectRequest(req, true, card, yesBtn, noBtn);
+        });
+        noBtn.addEventListener('click', () => {
+          respondToConnectRequest(req, false, card, yesBtn, noBtn);
+        });
+
+        actionsEl.appendChild(yesBtn);
+        actionsEl.appendChild(noBtn);
+        card.appendChild(textEl);
+        card.appendChild(actionsEl);
+        el.chatArea.appendChild(card);
+        scrollToBottom();
+      }
+
+      function handleIncomingConnectRequest(req) {
+        if (!req || req.id === undefined || req.id === null) return;
+        if (req.status !== 'pending') return;
+        if (!req.from_id || req.from_id === state.myId) return;
+
+        const reqId = String(req.id);
+        if (state.handledRequestIds.has(reqId)) return;
+
+        if (!state.pendingRequests.has(reqId)) {
+          state.pendingRequests.set(reqId, req);
+        }
+        renderIncomingRequestCard(req);
+      }
+
+      function rerenderPendingRequests() {
+        for (const req of state.pendingRequests.values()) {
+          renderIncomingRequestCard(req);
+        }
+      }
+
+      async function ensureInboxSubscription() {
+        if (!state.supabase || !state.myId || state.inboxChannel) return;
+
+        // 1. Dengarkan request baru (INSERT) yang ditujukan ke myId
+        const inboxChannel = state.supabase
+          .channel(`inbox:${state.myId}`)
+          .on(
+            'postgres_changes',
+            {
+              event: 'INSERT',
+              schema: 'public',
+              table: CONNECT_REQUESTS_TABLE,
+              filter: `to_id=eq.${state.myId}`
+            },
+            (payload) => {
+              if (payload && payload.new) {
+                handleIncomingConnectRequest(payload.new);
+              }
+            }
+          )
+          .subscribe((subStatus, err) => {
+            if (subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT') {
+              const detail = err && err.message ? ` (${err.message})` : '';
+              logSystem(`// peringatan: inbox connect_requests gagal [${subStatus}]${detail}`, 'error');
+            }
+          });
+
+        state.inboxChannel = inboxChannel;
+
+        // 2. Cek apakah sudah ada request pending untuk myId saat halaman pertama kali dibuka
+        try {
+          const { data, error } = await state.supabase
+            .from(CONNECT_REQUESTS_TABLE)
+            .select('*')
+            .eq('to_id', state.myId)
+            .eq('status', 'pending')
+            .order('created_at', { ascending: true });
+
+          if (error) {
+            logSystem(`// peringatan: gagal memeriksa permintaan masuk: ${error.message}`, 'error');
+            return;
+          }
+
+          if (Array.isArray(data)) {
+            for (const req of data) {
+              handleIncomingConnectRequest(req);
+            }
+          }
+        } catch (err) {
+          logSystem(`// peringatan: gagal memeriksa permintaan masuk: ${err.message}`, 'error');
+        }
+      }
+
+      async function handleOutgoingRequestUpdate(row, peerId) {
+        if (!row || row.id === undefined || row.id === null) return;
+        if (String(row.id) !== state.outgoingRequestId) return;
+
+        if (row.status === 'accepted') {
+          await unsubscribeOutgoingRequestChannel();
+          logSystem(`// ${peerId} menerima koneksi. siap chat!`, 'accent');
+        } else if (row.status === 'declined') {
+          await unsubscribeOutgoingRequestChannel();
+          await disconnectRoom(false);
+          logSystem(`// ${peerId} menolak permintaan koneksi.`, 'error');
+        }
+      }
+
+      async function subscribeOutgoingRequestStatus(requestId, targetPeerId) {
+        const reqIdStr = String(requestId);
+        await unsubscribeOutgoingRequestChannel();
+        state.outgoingRequestId = reqIdStr;
+        state.outgoingRequestPeer = targetPeerId;
+
+        const reqChannel = state.supabase
+          .channel(`connect-req:${reqIdStr}`)
+          .on(
+            'postgres_changes',
+            {
+              event: 'UPDATE',
+              schema: 'public',
+              table: CONNECT_REQUESTS_TABLE,
+              filter: `id=eq.${reqIdStr}`
+            },
+            (payload) => {
+              if (payload && payload.new) {
+                handleOutgoingRequestUpdate(payload.new, targetPeerId);
+              }
+            }
+          )
+          .subscribe(async (subStatus) => {
+            if (subStatus !== 'SUBSCRIBED' || state.outgoingRequestId !== reqIdStr) return;
+            // Cek status sekali jika penerima sudah menekan [YES]/[NO] sebelum filter UPDATE aktif
+            try {
+              const { data } = await state.supabase
+                .from(CONNECT_REQUESTS_TABLE)
+                .select('id, status')
+                .eq('id', requestId)
+                .maybeSingle();
+              if (data && data.status && data.status !== 'pending') {
+                handleOutgoingRequestUpdate(data, targetPeerId);
+              }
+            } catch (_) {
+              // abaikan
+            }
+          });
+
+        state.outgoingReqChannel = reqChannel;
       }
 
       async function handleRealtimeInsert(rawRow, expectedRoomId, expectedToken) {
@@ -1819,34 +2127,12 @@
         }
       }
 
-      async function connectToRoom() {
-        if (state.status === 'connected' || state.status === 'connecting') {
-          await disconnectRoom(true);
-          return;
-        }
-
-        if (!initSupabase()) return;
-
-        const targetPeerId = el.peerIdInput.value.trim();
-        if (!targetPeerId) {
-          logSystem('// error: masukkan ID teman terlebih dahulu.', 'error');
-          el.peerIdInput.focus();
-          return;
-        }
-        if (targetPeerId === state.myId) {
-          logSystem('// error: tidak bisa masuk room dengan ID milik sendiri.', 'error');
-          return;
-        }
-        if (!isValidUserId(targetPeerId)) {
-          logSystem('// error: format ID teman tidak valid (hanya huruf, angka, "-" atau "_", 3-48 karakter).', 'error');
-          return;
-        }
-
-        const roomId = buildRoomId(state.myId, targetPeerId);
+      async function enterRoom(targetPeerId, options = {}) {
+        const roomId = options.explicitRoomId || buildRoomId(state.myId, targetPeerId);
         const token = ++state.roomToken;
 
         await unsubscribeCurrentChannel();
-        if (token !== state.roomToken) return;
+        if (token !== state.roomToken) return false;
 
         state.peerId = targetPeerId;
         state.roomId = roomId;
@@ -1856,7 +2142,11 @@
         el.chatArea.innerHTML = '';
         revokeAllObjectUrls();
         renderBootBanner();
-        logSystem(`// masuk ke room ${roomId} (peer: ${targetPeerId})...`, 'info');
+        if (options.initialLog) {
+          logSystem(options.initialLog, options.initialLogVariant || 'info');
+        } else {
+          logSystem(`// masuk ke room ${roomId} (peer: ${targetPeerId})...`, 'info');
+        }
 
         // 1. Ambil 50 pesan terbaru dari Supabase
         let remoteRecords = [];
@@ -1869,7 +2159,7 @@
             .order('created_at', { ascending: false })
             .limit(HISTORY_LIMIT);
 
-          if (token !== state.roomToken) return;
+          if (token !== state.roomToken) return false;
 
           if (error) {
             fetchFailed = true;
@@ -1879,7 +2169,7 @@
             remoteRecords.sort((a, b) => a.timestamp - b.timestamp || String(a.remote_id).localeCompare(String(b.remote_id)));
           }
         } catch (err) {
-          if (token !== state.roomToken) return;
+          if (token !== state.roomToken) return false;
           fetchFailed = true;
           logSystem(`// error koneksi saat memuat riwayat: ${err.message}`, 'error');
         }
@@ -1891,7 +2181,7 @@
         } catch (_) {
           cachedRows = [];
         }
-        if (token !== state.roomToken) return;
+        if (token !== state.roomToken) return false;
 
         const cacheByRemoteId = new Map();
         for (const row of cachedRows) {
@@ -1937,7 +2227,9 @@
           scrollToBottom();
         }
 
-        if (token !== state.roomToken) return;
+        if (token !== state.roomToken) return false;
+
+        rerenderPendingRequests();
 
         // 3. Aktifkan subscription Supabase Realtime (postgres_changes INSERT)
         const channel = state.supabase
@@ -1973,6 +2265,68 @@
           });
 
         state.channel = channel;
+        return true;
+      }
+
+      async function connectToRoom() {
+        if (state.status === 'connected' || state.status === 'connecting') {
+          await disconnectRoom(true);
+          return;
+        }
+
+        if (!initSupabase()) return;
+        ensureInboxSubscription();
+
+        const targetPeerId = el.peerIdInput.value.trim();
+        if (!targetPeerId) {
+          logSystem('// error: masukkan ID teman terlebih dahulu.', 'error');
+          el.peerIdInput.focus();
+          return;
+        }
+        if (targetPeerId === state.myId) {
+          logSystem('// error: tidak bisa masuk room dengan ID milik sendiri.', 'error');
+          return;
+        }
+        if (!isValidUserId(targetPeerId)) {
+          logSystem('// error: format ID teman tidak valid (hanya huruf, angka, "-" atau "_", 3-48 karakter).', 'error');
+          return;
+        }
+
+        const roomId = buildRoomId(state.myId, targetPeerId);
+        await unsubscribeOutgoingRequestChannel();
+
+        let insertedReq = null;
+        try {
+          const { data, error } = await state.supabase
+            .from(CONNECT_REQUESTS_TABLE)
+            .insert({
+              from_id: state.myId,
+              to_id: targetPeerId,
+              room_id: roomId,
+              status: 'pending'
+            })
+            .select()
+            .single();
+
+          if (error) {
+            logSystem(`// error mengirim permintaan koneksi ke ${targetPeerId}: ${error.message}`, 'error');
+            return;
+          }
+          insertedReq = data;
+        } catch (err) {
+          logSystem(`// error mengirim permintaan koneksi ke ${targetPeerId}: ${err.message}`, 'error');
+          return;
+        }
+
+        const entered = await enterRoom(targetPeerId, {
+          explicitRoomId: roomId,
+          initialLog: `// mengirim permintaan koneksi ke ${targetPeerId}... menunggu konfirmasi`,
+          initialLogVariant: 'info'
+        });
+
+        if (entered && insertedReq && insertedReq.id !== undefined && state.roomId === roomId) {
+          await subscribeOutgoingRequestStatus(insertedReq.id, targetPeerId);
+        }
       }
 
       // ==================== SEND TEXT & MEDIA ====================
@@ -2379,13 +2733,19 @@
           }
         });
 
-        // Bersihkan Object URL & subscription saat tab ditutup
+        // Bersihkan Object URL & semua subscription saat tab ditutup
         window.addEventListener('beforeunload', () => {
           revokeAllObjectUrls();
-          if (state.channel && state.supabase) {
-            try {
-              state.supabase.removeChannel(state.channel);
-            } catch (_) {}
+          if (state.supabase) {
+            if (state.channel) {
+              try { state.supabase.removeChannel(state.channel); } catch (_) {}
+            }
+            if (state.inboxChannel) {
+              try { state.supabase.removeChannel(state.inboxChannel); } catch (_) {}
+            }
+            if (state.outgoingReqChannel) {
+              try { state.supabase.removeChannel(state.outgoingReqChannel); } catch (_) {}
+            }
           }
         });
       }
@@ -2405,10 +2765,16 @@
           logSystem(`// error IndexedDB: ${err.message} (cache lokal tidak aktif)`, 'error');
         }
 
+        const startRealtime = () => {
+          if (initSupabase()) {
+            ensureInboxSubscription();
+          }
+        };
+
         if (document.readyState === 'complete' || (window.supabase && typeof window.supabase.createClient === 'function')) {
-          initSupabase();
+          startRealtime();
         } else {
-          window.addEventListener('load', () => initSupabase(), { once: true });
+          window.addEventListener('load', startRealtime, { once: true });
         }
       }
 
