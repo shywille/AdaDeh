@@ -1104,6 +1104,7 @@
         status: 'offline', // offline | connecting | connected | disconnected
         renderedKeys: new Set(),
         cachingKeys: new Set(),
+        cleaningKeys: new Set(),
         activeObjectUrls: new Set(),
         clearStorageGroups: new Map(),
         selectedClearPeers: new Set(),
@@ -1313,6 +1314,19 @@
           return parsed.protocol === 'https:' || parsed.protocol === 'http:';
         } catch (_) {
           return false;
+        }
+      }
+
+      function extractStoragePathFromPublicUrl(url) {
+        if (!url || typeof url !== 'string') return '';
+        try {
+          const parsed = new URL(url);
+          const marker = `/storage/v1/object/public/${STORAGE_BUCKET}/`;
+          const idx = parsed.pathname.indexOf(marker);
+          if (idx === -1) return '';
+          return decodeURIComponent(parsed.pathname.slice(idx + marker.length));
+        } catch (_) {
+          return '';
         }
       }
 
@@ -1856,7 +1870,7 @@
             img.addEventListener('load', () => {
               if (shouldScroll) scrollToBottom();
               if (!hasLocalBlob && remoteUrl && options.cacheOnView) {
-                cacheRemoteMedia(record);
+                cacheRemoteMedia(record, { cleanupRemote: Boolean(options.cleanupRemote) });
               }
             });
             mediaEl = img;
@@ -1869,7 +1883,9 @@
             video.preload = 'metadata';
             video.className = 'media-frame';
             if (!hasLocalBlob && remoteUrl && options.cacheOnView) {
-              video.addEventListener('play', () => cacheRemoteMedia(record), { once: true });
+              video.addEventListener('play', () => {
+                cacheRemoteMedia(record, { cleanupRemote: Boolean(options.cleanupRemote) });
+              }, { once: true });
             }
             mediaEl = video;
             mediaWrap.appendChild(video);
@@ -1947,30 +1963,102 @@
         }
       }
 
-      async function cacheRemoteMedia(record) {
-        if (!record || record.type !== 'media') return;
+      async function deleteRemoteMessageRow(serverId) {
+        if (!state.supabase || serverId === undefined || serverId === null || String(serverId) === '') {
+          return false;
+        }
+        try {
+          const { error } = await state.supabase
+            .from(MESSAGES_TABLE)
+            .delete()
+            .eq('id', serverId);
+          if (error) {
+            console.warn('[Supabase] gagal auto-delete pesan:', serverId, error.message);
+            return false;
+          }
+          return true;
+        } catch (err) {
+          console.warn('[Supabase] gagal auto-delete pesan:', serverId, err.message);
+          return false;
+        }
+      }
+
+      async function deleteRemoteMediaObject(publicUrl) {
+        if (!state.supabase || !publicUrl) return false;
+        const objectPath = extractStoragePathFromPublicUrl(publicUrl);
+        if (!objectPath) return false;
+        try {
+          const { error } = await state.supabase.storage
+            .from(STORAGE_BUCKET)
+            .remove([objectPath]);
+          if (error) {
+            console.warn('[Supabase Storage] gagal hapus file media:', objectPath, error.message);
+            return false;
+          }
+          return true;
+        } catch (err) {
+          console.warn('[Supabase Storage] gagal hapus file media:', objectPath, err.message);
+          return false;
+        }
+      }
+
+      async function cleanupReceivedRemoteMessage(record) {
+        if (!record || record.sender_id === state.myId) return false;
+        const serverId = record.server_id !== undefined ? record.server_id : null;
+        if (serverId === null || String(serverId) === '') return false;
+
+        const cleanKey = String(serverId);
+        if (state.cleaningKeys.has(cleanKey)) return false;
+        state.cleaningKeys.add(cleanKey);
+
+        try {
+          if (record.type === 'media') {
+            const storageDeleted = await deleteRemoteMediaObject(record.content);
+            if (!storageDeleted) {
+              return false;
+            }
+          }
+          return await deleteRemoteMessageRow(serverId);
+        } finally {
+          state.cleaningKeys.delete(cleanKey);
+        }
+      }
+
+      async function cacheRemoteMedia(record, options = {}) {
+        if (!record || record.type !== 'media') return false;
         const url = record.content;
         const msgKey = record.remote_id || getMessageKey(record);
-        if (!msgKey || !isSafeUrl(url) || url.startsWith('blob:')) return;
-        if (state.cachingKeys.has(msgKey)) return;
+        if (!msgKey || !isSafeUrl(url) || url.startsWith('blob:')) return false;
+
+        const shouldCleanupRemote = Boolean(options.cleanupRemote) && record.sender_id !== state.myId;
+        if (state.cachingKeys.has(msgKey)) return false;
 
         state.cachingKeys.add(msgKey);
         try {
           const existing = await dbFindByRemoteId(msgKey);
           if (existing && existing.blob instanceof Blob) {
-            return;
+            if (shouldCleanupRemote) {
+              await cleanupReceivedRemoteMessage({
+                ...record,
+                server_id: record.server_id !== undefined && record.server_id !== null
+                  ? record.server_id
+                  : (existing.server_id !== undefined ? existing.server_id : null)
+              });
+            }
+            return true;
           }
 
           const resp = await fetch(url);
-          if (!resp.ok) return;
+          if (!resp.ok) return false;
           const blob = await resp.blob();
-          if (!blob || blob.size <= 0) return;
+          if (!blob || blob.size <= 0) return false;
 
           const mime = record.mime || blob.type || 'application/octet-stream';
           const safeName = sanitizeFilename(record.name || deriveFilenameFromUrl(url, mime));
 
-          await dbUpsertMessage({
+          const saved = await dbUpsertMessage({
             remote_id: msgKey,
+            server_id: record.server_id !== undefined ? record.server_id : null,
             room_id: record.room_id,
             sender_id: record.sender_id,
             type: 'media',
@@ -1983,12 +2071,23 @@
             timestamp: parseTimestamp(record.created_at || record.timestamp)
           });
 
+          if (!saved || !(saved.blob instanceof Blob)) {
+            return false;
+          }
+
           await refreshStorageUsage();
           if (state.roomId === record.room_id) {
             updateRenderedMediaToCached(msgKey, blob, safeName);
           }
+
+          // Setelah blob aman tersimpan di IndexedDB lokal, hapus file dari Storage lalu hapus baris messages
+          if (shouldCleanupRemote) {
+            await cleanupReceivedRemoteMessage(record);
+          }
+          return true;
         } catch (_) {
-          // gagal cache (mis. CORS/offline) -> media tetap tampil via public URL
+          // gagal cache (mis. CORS/offline) -> jangan hapus dari server agar media tetap bisa diakses
+          return false;
         } finally {
           state.cachingKeys.delete(msgKey);
         }
@@ -1999,8 +2098,10 @@
         const type = row.type === 'media' ? 'media' : 'text';
         const content = typeof row.content === 'string' ? row.content : '';
         const createdAt = row.created_at || new Date().toISOString();
+        const hasServerId = row.id !== undefined && row.id !== null && String(row.id) !== '';
         return {
           remote_id: getMessageKey(row),
+          server_id: hasServerId ? row.id : null,
           room_id: row.room_id || state.roomId,
           sender_id: row.sender_id || 'peer',
           type,
@@ -2596,6 +2697,8 @@
           return;
         }
 
+        const isFromPeer = record.sender_id !== state.myId;
+
         // Cek apakah sudah ada versi lokal (mis. salinan blob saat pengirim baru upload)
         const cached = await dbFindByRemoteId(record.remote_id);
         if (expectedToken !== state.roomToken || state.roomId !== expectedRoomId) return;
@@ -2609,20 +2712,32 @@
             }
           : record;
 
-        renderMessage(merged, true, { cacheOnView: true });
+        renderMessage(merged, true, { cacheOnView: isFromPeer, cleanupRemote: isFromPeer });
 
+        let savedLocally = Boolean(cached);
         if (!cached) {
           try {
-            await dbUpsertMessage(record);
+            const saved = await dbUpsertMessage(record);
+            savedLocally = Boolean(saved);
             await refreshStorageUsage();
           } catch (err) {
             logSystem(`// peringatan: gagal menyimpan cache pesan (${err.message})`, 'error');
           }
         }
 
-        // Untuk media baru dari peer lain tanpa cache lokal, simpan versi lokal ke IndexedDB
-        if (merged.type === 'media' && !(merged.blob instanceof Blob) && merged.sender_id !== state.myId) {
-          cacheRemoteMedia(merged);
+        // Auto-delete pesan teks di Supabase segera setelah berhasil disimpan ke IndexedDB lokal penerima
+        if (isFromPeer && record.type === 'text' && savedLocally) {
+          cleanupReceivedRemoteMessage(record);
+          return;
+        }
+
+        // Untuk media dari peer lain: unduh & simpan blob ke IndexedDB, hapus dari Storage chat-media, lalu hapus baris messages
+        if (isFromPeer && merged.type === 'media') {
+          if (merged.blob instanceof Blob) {
+            cleanupReceivedRemoteMessage(record);
+          } else {
+            cacheRemoteMedia(merged, { cleanupRemote: true });
+          }
         }
       }
 
@@ -2650,9 +2765,18 @@
           logSystem(`// masuk ke room ${targetPeerId}...`, 'info');
         }
 
-        // 1. Ambil 50 pesan terbaru dari Supabase
+        // 1. Selalu muat riwayat chat dari IndexedDB lokal terlebih dahulu
+        let cachedRows = [];
+        try {
+          cachedRows = await dbGetMessagesByRoom(roomId);
+        } catch (err) {
+          cachedRows = [];
+          logSystem(`// peringatan: gagal membaca riwayat IndexedDB lokal (${err.message})`, 'error');
+        }
+        if (token !== state.roomToken) return false;
+
+        // 2. Cek apakah masih ada pesan baru/tertunda di server Supabase yang belum terhapus
         let remoteRecords = [];
-        let fetchFailed = false;
         try {
           const { data, error } = await state.supabase
             .from(MESSAGES_TABLE)
@@ -2664,69 +2788,98 @@
           if (token !== state.roomToken) return false;
 
           if (error) {
-            fetchFailed = true;
-            logSystem(`// error memuat riwayat Supabase: ${error.message}`, 'error');
+            logSystem(`// peringatan: gagal memeriksa pesan baru di Supabase (${error.message})`, 'error');
           } else if (Array.isArray(data)) {
             remoteRecords = data.map(normalizeRemoteRow);
-            remoteRecords.sort((a, b) => a.timestamp - b.timestamp || String(a.remote_id).localeCompare(String(b.remote_id)));
           }
         } catch (err) {
           if (token !== state.roomToken) return false;
-          fetchFailed = true;
-          logSystem(`// error koneksi saat memuat riwayat: ${err.message}`, 'error');
+          logSystem(`// peringatan: gagal memeriksa pesan baru di Supabase (${err.message})`, 'error');
         }
 
-        // 2. Gabungkan dengan cache lokal IndexedDB (agar media ter-cache tidak diunduh ulang)
-        let cachedRows = [];
-        try {
-          cachedRows = await dbGetMessagesByRoom(roomId);
-        } catch (_) {
-          cachedRows = [];
+        // 3. Gabungkan riwayat IndexedDB lokal + pesan tertunda dari Supabase (tanpa duplikat)
+        const mergedMap = new Map();
+        for (const local of cachedRows) {
+          const key = local.remote_id || getMessageKey(local);
+          if (!key) continue;
+          mergedMap.set(String(key), {
+            ...local,
+            remote_id: String(key),
+            _fromRemote: false,
+            _hadLocal: true
+          });
         }
-        if (token !== state.roomToken) return false;
 
-        const cacheByRemoteId = new Map();
-        for (const row of cachedRows) {
-          if (row && row.remote_id) {
-            cacheByRemoteId.set(String(row.remote_id), row);
+        let newFromRemote = 0;
+        for (const rec of remoteRecords) {
+          const existing = mergedMap.get(rec.remote_id);
+          if (existing) {
+            mergedMap.set(rec.remote_id, {
+              ...rec,
+              ...existing,
+              server_id: rec.server_id !== null ? rec.server_id : (existing.server_id || null),
+              blob: existing.blob instanceof Blob ? existing.blob : undefined,
+              size: existing.blob instanceof Blob ? existing.blob.size : (existing.size || rec.size || 0),
+              name: existing.name || rec.name,
+              _fromRemote: true,
+              _hadLocal: true
+            });
+          } else {
+            newFromRemote += 1;
+            mergedMap.set(rec.remote_id, {
+              ...rec,
+              _fromRemote: true,
+              _hadLocal: false
+            });
           }
         }
 
-        if (!fetchFailed) {
-          if (remoteRecords.length > 0) {
-            logSystem(`// memuat ${remoteRecords.length} pesan terbaru dengan ${targetPeerId}...`, 'info');
-            for (const rec of remoteRecords) {
-              const local = cacheByRemoteId.get(rec.remote_id);
-              const toRender = local
-                ? {
-                    ...rec,
-                    blob: local.blob instanceof Blob ? local.blob : undefined,
-                    size: local.blob instanceof Blob ? local.blob.size : (local.size || 0),
-                    name: local.name || rec.name
-                  }
-                : rec;
+        const mergedRecords = Array.from(mergedMap.values()).sort(
+          (a, b) => (parseTimestamp(a.created_at || a.timestamp) - parseTimestamp(b.created_at || b.timestamp))
+            || String(a.remote_id).localeCompare(String(b.remote_id))
+        );
 
-              renderMessage(toRender, false, { cacheOnView: true });
+        if (mergedRecords.length > 0) {
+          const summarySuffix = newFromRemote > 0
+            ? ` (${cachedRows.length} lokal, ${newFromRemote} baru dari server)`
+            : ` (${cachedRows.length} dari lokal)`;
+          logSystem(`// memuat ${mergedRecords.length} pesan dengan ${targetPeerId}${summarySuffix}...`, 'info');
 
-              if (!local) {
-                try {
-                  await dbUpsertMessage(rec);
-                } catch (_) {
-                  // abaikan kegagalan cache per item
+          for (const rec of mergedRecords) {
+            const isFromPeer = rec.sender_id !== state.myId;
+            renderMessage(rec, false, {
+              cacheOnView: rec._fromRemote && isFromPeer,
+              cleanupRemote: rec._fromRemote && isFromPeer
+            });
+
+            let savedLocally = rec._hadLocal;
+            if (!rec._hadLocal) {
+              try {
+                const { _fromRemote, _hadLocal, ...toSave } = rec;
+                const saved = await dbUpsertMessage(toSave);
+                savedLocally = Boolean(saved);
+              } catch (_) {
+                // abaikan kegagalan cache per item
+              }
+            }
+
+            // Bersihkan pesan tertunda milik lawan bicara setelah tersimpan di IndexedDB lokal
+            if (rec._fromRemote && isFromPeer && rec.server_id !== null) {
+              if (rec.type === 'text' && savedLocally) {
+                cleanupReceivedRemoteMessage(rec);
+              } else if (rec.type === 'media') {
+                if (rec.blob instanceof Blob) {
+                  cleanupReceivedRemoteMessage(rec);
+                } else {
+                  cacheRemoteMedia(rec, { cleanupRemote: true });
                 }
               }
             }
-            scrollToBottom();
-            await refreshStorageUsage();
-          } else {
-            logSystem(`// belum ada riwayat pesan dengan ${targetPeerId}.`);
-          }
-        } else if (cachedRows.length > 0) {
-          logSystem(`// menampilkan ${cachedRows.length} pesan dari cache IndexedDB lokal.`, 'info');
-          for (const rec of cachedRows.slice(-HISTORY_LIMIT)) {
-            renderMessage(rec, false, { cacheOnView: false });
           }
           scrollToBottom();
+          await refreshStorageUsage();
+        } else {
+          logSystem(`// belum ada riwayat pesan dengan ${targetPeerId}.`);
         }
 
         if (token !== state.roomToken) return false;
