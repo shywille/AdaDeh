@@ -278,6 +278,26 @@
       border-color: var(--cyan);
     }
 
+    .term-btn-accept {
+      background: #102420;
+      border-color: #25574d;
+      color: var(--teal);
+      font-weight: 500;
+    }
+    .term-btn-accept:hover:not(:disabled) {
+      background: #17352f;
+      border-color: var(--teal);
+    }
+
+    .term-btn.is-reject {
+      color: var(--red);
+      border-color: #3a1f1f;
+    }
+    .term-btn.is-reject:hover:not(:disabled) {
+      background: #1c1010;
+      border-color: var(--red);
+    }
+
     .term-btn-danger {
       color: var(--red);
       border-color: #3a1f1f;
@@ -788,6 +808,7 @@
           spellcheck="false"
           aria-label="ID teman untuk dihubungkan"
         />
+        <button type="button" class="term-btn term-btn-accept" id="acceptBtn" hidden>accept</button>
         <button type="button" class="term-btn term-btn-cyan" id="connectBtn">connect</button>
       </div>
 
@@ -871,7 +892,7 @@
       const SESSION_ID_KEY = 'adadeh_session_peer_id';
       const PRIMARY_ID_KEY = 'adadeh_primary_peer_id';
       const DEFAULT_MESSAGE_PLACEHOLDER = 'ketik pesan atau /help...';
-      const PENDING_REPLY_PLACEHOLDER = 'balas yes untuk terima / no untuk tolak...';
+      const PENDING_REPLY_PLACEHOLDER = 'balas yes atau klik accept (no/reject untuk tolak)...';
 
       const MAX_MEDIA_BYTES = 25 * 1024 * 1024; // 25 MB batas aman per file media
       const CHUNK_SIZE = 64 * 1024;             // 64 KB per chunk WebRTC DataChannel
@@ -919,6 +940,7 @@
         myPeerId: document.getElementById('myPeerId'),
         copyIdBtn: document.getElementById('copyIdBtn'),
         peerIdInput: document.getElementById('peerIdInput'),
+        acceptBtn: document.getElementById('acceptBtn'),
         connectBtn: document.getElementById('connectBtn'),
         statusBadge: document.getElementById('statusBadge'),
         statusText: document.getElementById('statusText'),
@@ -1396,6 +1418,11 @@
         el.statusBadge.dataset.state = newStatus;
         el.statusText.textContent = customLabel || newStatus;
 
+        const showAccept = newStatus === 'connecting' && state.connRole === 'incoming' && !state.approved;
+        el.acceptBtn.hidden = !showAccept;
+        el.acceptBtn.disabled = !showAccept || !(state.conn && state.conn.open);
+        el.connectBtn.classList.toggle('is-reject', showAccept);
+
         if (newStatus === 'connected') {
           el.connectBtn.textContent = 'disconnect';
           el.connectBtn.disabled = false;
@@ -1848,7 +1875,7 @@
         state.requestPrompted = true;
         clearPromptTimer();
         logSystem(
-          `// ${peerId} ingin connect dengan Anda. balas "yes" di chat untuk menerima atau "no" untuk menolak.`,
+          `// ${peerId} ingin connect dengan Anda. balas "yes" di chat atau klik tombol "accept" untuk menerima ("no" / "reject" untuk menolak).`,
           'info'
         );
         el.messageInput.focus();
@@ -2516,6 +2543,7 @@
 
       function bindEvents() {
         el.copyIdBtn.addEventListener('click', copyMyId);
+        el.acceptBtn.addEventListener('click', acceptIncomingConnection);
         el.connectBtn.addEventListener('click', connectToPeer);
 
         el.peerIdInput.addEventListener('keydown', (e) => {
