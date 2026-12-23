@@ -471,6 +471,24 @@
       display: none;
     }
 
+    .connect-req-card.is-missed {
+      background-color: #161111;
+      border-color: #4a2424;
+      border-left-color: var(--red);
+      color: var(--text);
+    }
+
+    .term-btn-dismiss {
+      background: transparent;
+      border-color: var(--border);
+      color: var(--muted);
+      padding: 3px 9px;
+    }
+    .term-btn-dismiss:hover:not(:disabled) {
+      border-color: var(--text);
+      color: var(--text);
+    }
+
     .connect-req-text {
       min-width: 0;
       word-break: break-word;
@@ -1047,6 +1065,7 @@
       const DB_VERSION = 3;
       const STORE_NAME = 'messages';
       const MY_ID_STORAGE_KEY = 'adadeh_my_id';
+      const DISMISSED_MISSED_KEY = 'adadeh_dismissed_missed_ids';
 
       const HISTORY_LIMIT = 50;
       const MAX_IMAGE_DIM = 1280;                // Resize proporsional maks 1280px
@@ -1072,6 +1091,8 @@
         pendingTargetPeerId: '',
         pendingRoomId: '',
         pendingRequests: new Map(),
+        missedRequests: new Map(),
+        dismissedMissedIds: new Set(),
         handledRequestIds: new Set(),
         recentLeaveNotifs: new Map(),
         peerOnline: null, // null | true | false
@@ -1216,6 +1237,37 @@
         const hh = String(d.getHours()).padStart(2, '0');
         const mm = String(d.getMinutes()).padStart(2, '0');
         return `${hh}:${mm}`;
+      }
+
+      function formatDateTime(value) {
+        const ts = parseTimestamp(value);
+        const d = new Date(ts);
+        const dd = String(d.getDate()).padStart(2, '0');
+        const mo = String(d.getMonth() + 1).padStart(2, '0');
+        const yyyy = d.getFullYear();
+        const hh = String(d.getHours()).padStart(2, '0');
+        const mm = String(d.getMinutes()).padStart(2, '0');
+        return `${dd}/${mo}/${yyyy} ${hh}:${mm}`;
+      }
+
+      function loadDismissedMissedIds() {
+        try {
+          const raw = localStorage.getItem(DISMISSED_MISSED_KEY);
+          if (!raw) return new Set();
+          const arr = JSON.parse(raw);
+          return new Set(Array.isArray(arr) ? arr.map(String) : []);
+        } catch (_) {
+          return new Set();
+        }
+      }
+
+      function saveDismissedMissedIds() {
+        try {
+          const trimmed = Array.from(state.dismissedMissedIds).slice(-200);
+          localStorage.setItem(DISMISSED_MISSED_KEY, JSON.stringify(trimmed));
+        } catch (_) {
+          // abaikan jika localStorage diblokir
+        }
       }
 
       function parseTimestamp(value) {
@@ -2159,7 +2211,8 @@
 
         const textEl = document.createElement('span');
         textEl.className = 'connect-req-text';
-        textEl.textContent = `// permintaan chat masuk dari ${req.from_id}`;
+        const reqTime = req.created_at ? ` (${formatDateTime(req.created_at)})` : '';
+        textEl.textContent = `// permintaan chat masuk dari ${req.from_id}${reqTime}`;
 
         const actionsEl = document.createElement('div');
         actionsEl.className = 'connect-req-actions';
@@ -2189,12 +2242,56 @@
         scrollToBottom();
       }
 
+      function renderMissedRequestCard(req) {
+        const reqId = String(req.id);
+        const existingCard = el.chatArea.querySelector(`[data-missed-id="${reqId}"]`);
+        if (existingCard) return;
+
+        const card = document.createElement('div');
+        card.className = 'log-entry connect-req-card is-missed';
+        card.dataset.missedId = reqId;
+
+        const textEl = document.createElement('span');
+        textEl.className = 'connect-req-text';
+        textEl.textContent = `// [offline] ${req.from_id} ingin connect pada ${formatDateTime(req.created_at)}`;
+
+        const actionsEl = document.createElement('div');
+        actionsEl.className = 'connect-req-actions';
+
+        const dismissBtn = document.createElement('button');
+        dismissBtn.type = 'button';
+        dismissBtn.className = 'term-btn term-btn-dismiss';
+        dismissBtn.textContent = '[tutup]';
+        dismissBtn.addEventListener('click', () => {
+          state.missedRequests.delete(reqId);
+          state.dismissedMissedIds.add(reqId);
+          saveDismissedMissedIds();
+          removeRequestCard(card);
+        });
+
+        actionsEl.appendChild(dismissBtn);
+        card.appendChild(textEl);
+        card.appendChild(actionsEl);
+        el.chatArea.appendChild(card);
+        scrollToBottom();
+      }
+
       function handleIncomingConnectRequest(req) {
         if (!req || req.id === undefined || req.id === null) return;
-        if (req.status !== 'pending') return;
         if (!req.from_id || req.from_id === state.myId) return;
 
         const reqId = String(req.id);
+
+        if (req.status === 'missed') {
+          if (state.dismissedMissedIds.has(reqId)) return;
+          if (!state.missedRequests.has(reqId)) {
+            state.missedRequests.set(reqId, req);
+          }
+          renderMissedRequestCard(req);
+          return;
+        }
+
+        if (req.status !== 'pending') return;
         if (state.handledRequestIds.has(reqId)) return;
 
         if (!state.pendingRequests.has(reqId)) {
@@ -2204,6 +2301,9 @@
       }
 
       function rerenderPendingRequests() {
+        for (const req of state.missedRequests.values()) {
+          renderMissedRequestCard(req);
+        }
         for (const req of state.pendingRequests.values()) {
           renderIncomingRequestCard(req);
         }
@@ -2352,7 +2452,27 @@
 
         state.inboxChannel = inboxChannel;
 
-        // 2. Cek apakah sudah ada request pending untuk myId saat halaman pertama kali dibuka
+        // 2. Cek apakah ada notifikasi missed connect (saat offline) untuk myId
+        try {
+          const { data: missedData, error: missedError } = await state.supabase
+            .from(CONNECT_REQUESTS_TABLE)
+            .select('*')
+            .eq('to_id', state.myId)
+            .eq('status', 'missed')
+            .order('created_at', { ascending: false })
+            .limit(30);
+
+          if (!missedError && Array.isArray(missedData)) {
+            missedData.reverse();
+            for (const req of missedData) {
+              handleIncomingConnectRequest(req);
+            }
+          }
+        } catch (_) {
+          // abaikan jika gagal membaca missed notifications
+        }
+
+        // 3. Cek apakah sudah ada request pending untuk myId saat halaman pertama kali dibuka
         try {
           const { data, error } = await state.supabase
             .from(CONNECT_REQUESTS_TABLE)
@@ -2724,7 +2844,32 @@
         }
 
         if (!isPeerOnline(targetPeerId)) {
+          const offlineRoomId = buildRoomId(state.myId, targetPeerId);
           logSystem(`// error: ${targetPeerId} sedang offline atau tidak membuka website. tidak dapat terhubung.`, 'error');
+          try {
+            const { data: missedRow, error: missedErr } = await state.supabase
+              .from(CONNECT_REQUESTS_TABLE)
+              .insert({
+                from_id: state.myId,
+                to_id: targetPeerId,
+                room_id: offlineRoomId,
+                status: 'missed'
+              })
+              .select()
+              .single();
+
+            if (missedErr) {
+              logSystem(
+                `// catatan: gagal menyimpan notif offline (${missedErr.message}). pastikan kolom status mengizinkan nilai 'missed'.`,
+                'error'
+              );
+            } else {
+              const savedAt = missedRow && missedRow.created_at ? missedRow.created_at : new Date().toISOString();
+              logSystem(`// notifikasi percobaan koneksi disimpan untuk ${targetPeerId} (${formatDateTime(savedAt)}).`, 'info');
+            }
+          } catch (err) {
+            logSystem(`// catatan: gagal menyimpan notif offline (${err.message}).`, 'error');
+          }
           return;
         }
 
@@ -3409,6 +3554,7 @@
         bindEvents();
 
         state.myId = getOrCreateMyId();
+        state.dismissedMissedIds = loadDismissedMissedIds();
         el.myPeerId.textContent = state.myId;
         el.copyIdBtn.disabled = false;
 
