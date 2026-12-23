@@ -1,0 +1,2644 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>AdaDeh — P2P Terminal Chat</title>
+  <meta name="description" content="AdaDeh: aplikasi chat Peer-to-Peer (P2P) bergaya terminal retro dengan penyimpanan lokal IndexedDB tanpa backend." />
+  <meta name="theme-color" content="#0c0c0c" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <!-- PeerJS CDN (P2P WebRTC DataChannel) -->
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js" defer></script>
+
+  <style>
+    /* ==================== CSS: RETRO TERMINAL THEME ==================== */
+    :root {
+      --bg: #0c0c0c;
+      --bg-panel: #111111;
+      --bg-input: #0f0f0f;
+      --bg-hover: #181c1c;
+      --border: #232828;
+      --border-focus: #4ec9b0;
+
+      --text: #d4d4d4;
+      --teal: #4ec9b0;
+      --cyan: #569cd6;
+      --red: #f44747;
+      --muted: #6a6a6a;
+
+      --font-mono: 'JetBrains Mono', 'Courier New', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --radius: 2px;
+    }
+
+    *,
+    *::before,
+    *::after {
+      box-sizing: border-box;
+    }
+
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      overflow: hidden;
+    }
+
+    /* Full-height responsive shell */
+    .terminal-app {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      height: 100dvh;
+      width: 100%;
+      max-width: 1120px;
+      margin: 0 auto;
+      border-left: 1px solid #181818;
+      border-right: 1px solid #181818;
+      background-color: var(--bg);
+      position: relative;
+    }
+
+    /* Custom subtle scrollbar */
+    ::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    ::-webkit-scrollbar-track {
+      background: var(--bg);
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #252929;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #363d3d;
+    }
+
+    /* ==================== HEADER ==================== */
+    .header-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      background-color: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .prompt-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .prompt-prefix {
+      color: var(--teal);
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-name {
+      color: var(--text);
+      font-weight: 500;
+      font-size: 13px;
+      padding: 1px 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      border-radius: var(--radius);
+    }
+
+    .cursor-blink {
+      display: inline-block;
+      width: 7px;
+      height: 14px;
+      background-color: var(--teal);
+      animation: blink 1.1s steps(1, end) infinite;
+      flex-shrink: 0;
+    }
+
+    @keyframes blink {
+      0%, 49% { opacity: 1; }
+      50%, 100% { opacity: 0; }
+    }
+
+    .storage-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+      font-size: 12px;
+    }
+
+    .storage-usage {
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .storage-usage strong {
+      color: var(--teal);
+      font-weight: 500;
+    }
+
+    /* ==================== CONNECTION BAR ==================== */
+    .connection-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px 14px;
+      padding: 8px 14px;
+      background-color: #0e0e0e;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      font-size: 12.5px;
+    }
+
+    .conn-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .conn-group-connect {
+      flex: 1 1 280px;
+      max-width: 440px;
+    }
+
+    .conn-label {
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    .my-id-value {
+      color: var(--teal);
+      font-weight: 600;
+      background: #131919;
+      border: 1px solid var(--border);
+      padding: 3px 8px;
+      border-radius: var(--radius);
+      user-select: all;
+      white-space: nowrap;
+    }
+
+    .status-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 8px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      font-size: 12px;
+      white-space: nowrap;
+      text-transform: lowercase;
+      background: var(--bg);
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background-color: var(--muted);
+      flex-shrink: 0;
+    }
+
+    .status-badge[data-state="offline"] { color: var(--muted); }
+    .status-badge[data-state="offline"] .status-dot { background-color: var(--muted); }
+
+    .status-badge[data-state="connecting"] { color: var(--cyan); border-color: #253d54; }
+    .status-badge[data-state="connecting"] .status-dot {
+      background-color: var(--cyan);
+      animation: pulse 1s ease-in-out infinite;
+    }
+
+    .status-badge[data-state="connected"] { color: var(--teal); border-color: #1f4a41; }
+    .status-badge[data-state="connected"] .status-dot { background-color: var(--teal); }
+
+    .status-badge[data-state="disconnected"] { color: var(--red); border-color: #4a2020; }
+    .status-badge[data-state="disconnected"] .status-dot { background-color: var(--red); }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.25; }
+    }
+
+    /* ==================== BUTTONS & INPUTS ==================== */
+    button,
+    input,
+    textarea {
+      font-family: var(--font-mono);
+      color: var(--text);
+      outline: none;
+    }
+
+    .term-btn {
+      background: var(--bg);
+      color: var(--teal);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 4px 10px;
+      font-size: 12px;
+      line-height: 1.3;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+
+    .term-btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--teal);
+    }
+
+    .term-btn:focus-visible {
+      border-color: var(--teal);
+    }
+
+    .term-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .term-btn-cyan {
+      color: var(--cyan);
+    }
+    .term-btn-cyan:hover:not(:disabled) {
+      border-color: var(--cyan);
+    }
+
+    .term-btn-danger {
+      color: var(--red);
+      border-color: #3a1f1f;
+      background: transparent;
+      padding: 3px 8px;
+    }
+    .term-btn-danger:hover:not(:disabled) {
+      background: #1c1010;
+      border-color: var(--red);
+    }
+
+    .term-btn-link {
+      border: none;
+      background: transparent;
+      padding: 0;
+      color: var(--red);
+      font-size: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .term-btn-link:hover {
+      text-decoration: underline;
+    }
+
+    .term-input {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 4px 9px;
+      font-size: 12.5px;
+      color: var(--text);
+      min-width: 0;
+      width: 100%;
+      transition: border-color 0.12s ease;
+    }
+
+    .term-input::placeholder {
+      color: #505050;
+    }
+
+    .term-input:focus {
+      border-color: var(--border-focus);
+    }
+
+    /* ==================== CHAT AREA ==================== */
+    .chat-area {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      overflow-x: hidden;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      scroll-behavior: auto;
+      position: relative;
+    }
+
+    .chat-area.drag-over::after {
+      content: "// lepas file foto atau video untuk mengirim";
+      position: fixed;
+      inset: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(12, 12, 12, 0.9);
+      border: 1px dashed var(--teal);
+      color: var(--teal);
+      font-size: 14px;
+      pointer-events: none;
+      z-index: 40;
+    }
+
+    .log-entry {
+      display: block;
+      word-break: break-word;
+      overflow-wrap: anywhere;
+      font-size: 13.5px;
+      line-height: 1.5;
+      padding: 2px 0;
+    }
+
+    .log-system {
+      color: var(--muted);
+      font-size: 12.5px;
+      white-space: pre-wrap;
+    }
+
+    .log-system.is-error {
+      color: var(--red);
+    }
+
+    .log-system.is-accent {
+      color: var(--teal);
+    }
+
+    .log-system.is-info {
+      color: var(--cyan);
+    }
+
+    .msg-line {
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      padding: 3px 6px;
+      border-left: 2px solid transparent;
+      border-radius: 0 var(--radius) var(--radius) 0;
+    }
+
+    .msg-line:hover {
+      background-color: #111313;
+    }
+
+    .msg-line.sender-me {
+      border-left-color: rgba(78, 201, 176, 0.45);
+    }
+
+    .msg-line.sender-peer {
+      border-left-color: rgba(86, 156, 214, 0.55);
+    }
+
+    .msg-meta-time {
+      color: var(--muted);
+      font-size: 11px;
+      flex-shrink: 0;
+      user-select: none;
+    }
+
+    .msg-prompt {
+      font-weight: 600;
+      flex-shrink: 0;
+      user-select: none;
+    }
+
+    .sender-me .msg-prompt {
+      color: var(--teal);
+    }
+
+    .sender-peer .msg-prompt {
+      color: var(--cyan);
+    }
+
+    .msg-body {
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+
+    .msg-text {
+      white-space: pre-wrap;
+      color: var(--text);
+    }
+
+    .msg-text a {
+      color: var(--cyan);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+    .msg-text a:hover {
+      color: var(--teal);
+    }
+
+    /* Media rendering inside chat */
+    .media-block {
+      margin-top: 4px;
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 4px;
+    }
+
+    .media-frame {
+      max-width: min(460px, 100%);
+      max-height: 360px;
+      border: 1px solid var(--border);
+      background: #060606;
+      border-radius: var(--radius);
+      display: block;
+    }
+
+    img.media-frame {
+      object-fit: contain;
+      cursor: zoom-in;
+    }
+
+    img.media-frame:hover {
+      border-color: var(--teal);
+    }
+
+    video.media-frame {
+      width: auto;
+      max-width: min(480px, 100%);
+      max-height: 360px;
+    }
+
+    .media-caption {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    .media-save-link {
+      color: var(--teal);
+      text-decoration: none;
+    }
+    .media-save-link:hover {
+      text-decoration: underline;
+    }
+
+    /* Progress bar for chunked media transfer */
+    .transfer-bar {
+      display: none;
+      align-items: center;
+      gap: 10px;
+      padding: 5px 14px;
+      border-top: 1px solid var(--border);
+      background: #0e1212;
+      font-size: 11.5px;
+      color: var(--cyan);
+      flex-shrink: 0;
+    }
+
+    .transfer-bar.is-active {
+      display: flex;
+    }
+
+    .transfer-text {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+
+    .transfer-track {
+      flex: 1 1 auto;
+      height: 4px;
+      background: #1d2424;
+      overflow: hidden;
+      min-width: 60px;
+    }
+
+    .transfer-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--teal);
+      transition: width 0.08s linear;
+    }
+
+    /* ==================== FOOTER INPUT BAR ==================== */
+    .input-bar {
+      display: flex;
+      align-items: flex-end;
+      gap: 8px;
+      padding: 10px 14px;
+      padding-bottom: max(10px, env(safe-area-inset-bottom));
+      background-color: var(--bg-panel);
+      border-top: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .chat-input-wrap {
+      flex: 1 1 auto;
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 5px 9px;
+      min-width: 0;
+      transition: border-color 0.12s ease;
+    }
+
+    .chat-input-wrap:focus-within {
+      border-color: var(--border-focus);
+    }
+
+    .input-glyph {
+      color: var(--teal);
+      font-weight: 600;
+      user-select: none;
+      line-height: 1.45;
+      flex-shrink: 0;
+    }
+
+    .chat-input {
+      flex: 1 1 auto;
+      width: 100%;
+      min-width: 0;
+      border: none;
+      background: transparent;
+      color: var(--text);
+      font-size: 13.5px;
+      line-height: 1.45;
+      resize: none;
+      max-height: 120px;
+      padding: 0;
+      overflow-y: auto;
+    }
+
+    .chat-input::placeholder {
+      color: #505050;
+    }
+
+    .footer-btn {
+      padding: 6px 11px;
+      font-size: 12.5px;
+      height: 33px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .send-btn {
+      background: #102420;
+      border-color: #25574d;
+      color: var(--teal);
+      font-weight: 500;
+    }
+
+    .send-btn:hover:not(:disabled) {
+      background: #17352f;
+      border-color: var(--teal);
+    }
+
+    #mediaFileInput {
+      display: none;
+    }
+
+    /* ==================== MODAL (CONFIRM & LIGHTBOX) ==================== */
+    .modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.82);
+      z-index: 100;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+
+    .modal-backdrop.is-open {
+      display: flex;
+    }
+
+    .modal-box {
+      width: 100%;
+      max-width: 440px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      padding: 16px;
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.7);
+    }
+
+    .modal-title {
+      color: var(--red);
+      font-size: 13.5px;
+      font-weight: 600;
+      margin: 0 0 8px 0;
+    }
+
+    .modal-desc {
+      color: var(--text);
+      font-size: 12.5px;
+      margin: 0 0 14px 0;
+      line-height: 1.55;
+    }
+
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+
+    .lightbox-img {
+      max-width: 94vw;
+      max-height: 88vh;
+      border: 1px solid var(--border);
+      background: #060606;
+      object-fit: contain;
+    }
+
+    .lightbox-close {
+      position: fixed;
+      top: 14px;
+      right: 16px;
+      z-index: 101;
+    }
+
+    /* ==================== RESPONSIVE ==================== */
+    @media (max-width: 680px) {
+      .terminal-app {
+        border-left: none;
+        border-right: none;
+      }
+
+      .header-bar {
+        padding: 8px 10px;
+        flex-wrap: wrap;
+        gap: 6px 10px;
+      }
+
+      .prompt-prefix {
+        font-size: 12.5px;
+      }
+
+      .brand-name {
+        font-size: 11.5px;
+      }
+
+      .storage-controls {
+        font-size: 11.5px;
+        gap: 8px;
+        margin-left: auto;
+      }
+
+      .connection-bar {
+        padding: 8px 10px;
+        gap: 8px;
+      }
+
+      .conn-group-id {
+        flex: 1 1 auto;
+      }
+
+      .conn-group-status {
+        margin-left: auto;
+      }
+
+      .conn-group-connect {
+        order: 3;
+        flex: 1 1 100%;
+        max-width: 100%;
+      }
+
+      .term-input,
+      .chat-input {
+        font-size: 16px; /* Prevents iOS auto-zoom on focus */
+      }
+
+      .chat-area {
+        padding: 10px;
+      }
+
+      .msg-line {
+        flex-wrap: wrap;
+        gap: 2px 6px;
+        padding: 4px 6px;
+      }
+
+      .msg-body {
+        flex: 1 1 100%;
+        margin-top: 1px;
+      }
+
+      .input-bar {
+        padding: 8px 10px;
+        padding-bottom: max(8px, env(safe-area-inset-bottom));
+        gap: 6px;
+      }
+
+      .footer-btn {
+        padding: 6px 9px;
+        font-size: 12px;
+        height: 36px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- ==================== HTML STRUCTURE ==================== -->
+  <div class="terminal-app" id="terminalApp">
+    <!-- Header atas -->
+    <header class="header-bar">
+      <div class="prompt-title">
+        <span class="prompt-prefix">[user@termchat ~]$</span>
+        <span class="brand-name">AdaDeh</span>
+        <span class="cursor-blink" aria-hidden="true"></span>
+      </div>
+
+      <div class="storage-controls">
+        <span class="storage-usage" id="storageUsage" aria-live="polite">
+          storage: <strong id="storageValue">0.0 KB</strong>
+        </span>
+        <button type="button" class="term-btn-link" id="clearStorageBtn" title="Hapus semua riwayat chat &amp; media di IndexedDB">
+          [clear storage]
+        </button>
+      </div>
+    </header>
+
+    <!-- Connection bar -->
+    <section class="connection-bar" aria-label="Pengaturan koneksi Peer-to-Peer">
+      <div class="conn-group conn-group-id">
+        <span class="conn-label">id:</span>
+        <code class="my-id-value" id="myPeerId">generating...</code>
+        <button type="button" class="term-btn" id="copyIdBtn" disabled>copy</button>
+      </div>
+
+      <div class="conn-group conn-group-connect">
+        <input
+          type="text"
+          class="term-input"
+          id="peerIdInput"
+          placeholder="id teman (contoh: term-a7b3c)"
+          autocomplete="off"
+          autocapitalize="none"
+          spellcheck="false"
+          aria-label="ID teman untuk dihubungkan"
+        />
+        <button type="button" class="term-btn term-btn-cyan" id="connectBtn">connect</button>
+      </div>
+
+      <div class="conn-group conn-group-status">
+        <span class="status-badge" id="statusBadge" data-state="offline" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="statusText">offline</span>
+        </span>
+      </div>
+    </section>
+
+    <!-- Area chat (scrollable) -->
+    <main class="chat-area" id="chatArea" role="log" aria-live="polite" aria-label="Log pesan chat"></main>
+
+    <!-- Indikator progress transfer media (muncul saat mengirim/menerima file) -->
+    <div class="transfer-bar" id="transferBar" aria-live="polite">
+      <span class="transfer-text" id="transferText">// transfer...</span>
+      <div class="transfer-track">
+        <div class="transfer-fill" id="transferFill"></div>
+      </div>
+      <span id="transferPct">0%</span>
+    </div>
+
+    <!-- Footer input bar -->
+    <footer class="input-bar">
+      <input
+        type="file"
+        id="mediaFileInput"
+        accept="image/*,video/*"
+        aria-label="Pilih foto atau video"
+      />
+      <button type="button" class="term-btn footer-btn" id="mediaBtn" title="Kirim foto atau video (maks 25 MB, foto dikompresi 22% &amp; maks 1280px)">
+        [+ media]
+      </button>
+
+      <div class="chat-input-wrap">
+        <span class="input-glyph" aria-hidden="true">$</span>
+        <textarea
+          id="messageInput"
+          class="chat-input"
+          rows="1"
+          placeholder="ketik pesan atau /help..."
+          enterkeyhint="send"
+          aria-label="Kolom pesan"
+        ></textarea>
+      </div>
+
+      <button type="button" class="term-btn footer-btn send-btn" id="sendBtn">send</button>
+    </footer>
+  </div>
+
+  <!-- Modal konfirmasi [clear storage] -->
+  <div class="modal-backdrop" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+    <div class="modal-box">
+      <h2 class="modal-title" id="confirmTitle">// konfirmasi: clear storage</h2>
+      <p class="modal-desc" id="confirmDesc">
+        Hapus permanen seluruh riwayat chat teks dan file media (foto/video) dari IndexedDB browser ini? Tindakan ini tidak dapat dibatalkan.
+      </p>
+      <div class="modal-actions">
+        <button type="button" class="term-btn" id="cancelClearBtn">batal</button>
+        <button type="button" class="term-btn term-btn-danger" id="confirmClearBtn">hapus semua</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Lightbox preview gambar -->
+  <div class="modal-backdrop" id="lightboxModal" role="dialog" aria-modal="true" aria-label="Pratinjau gambar">
+    <button type="button" class="term-btn lightbox-close" id="lightboxCloseBtn">[tutup]</button>
+    <img src="" alt="Pratinjau gambar" class="lightbox-img" id="lightboxImg" />
+  </div>
+
+  <script>
+    (() => {
+      'use strict';
+
+      // ==================== CONFIG & STATE ====================
+      const APP_NAME = 'AdaDeh';
+      const DB_NAME = 'AdaDehDB';
+      const DB_VERSION = 2;
+      const STORE_NAME = 'messages';
+      const SESSION_ID_KEY = 'adadeh_session_peer_id';
+      const PRIMARY_ID_KEY = 'adadeh_primary_peer_id';
+      const DEFAULT_MESSAGE_PLACEHOLDER = 'ketik pesan atau /help...';
+      const PENDING_REPLY_PLACEHOLDER = 'balas yes untuk terima / no untuk tolak...';
+
+      const MAX_MEDIA_BYTES = 25 * 1024 * 1024; // 25 MB batas aman per file media
+      const CHUNK_SIZE = 64 * 1024;             // 64 KB per chunk WebRTC DataChannel
+      const MAX_IMAGE_DIM = 1280;               // Batas lebar/tinggi maksimal foto (px)
+      const IMAGE_COMPRESS_RATIO = 0.22;        // Kompresi 22% (pengurangan kualitas 22%)
+      const IMAGE_COMPRESS_QUALITY = 1 - IMAGE_COMPRESS_RATIO; // 0.78
+      const MAX_ID_RETRIES = 4;
+
+      const PEER_CONFIG = {
+        debug: 0,
+        config: {
+          iceServers: [
+            { urls: 'stun:stun.l.google.com:19302' },
+            { urls: 'stun:stun1.l.google.com:19302' }
+          ]
+        }
+      };
+
+      const state = {
+        db: null,
+        peer: null,
+        conn: null,
+        myId: '',
+        isPrimaryId: false,
+        idRetries: 0,
+        status: 'offline',          // offline | connecting | connected | disconnected
+        connRole: '',               // '' | 'outgoing' | 'incoming'
+        approved: false,            // true hanya setelah peer tujuan membalas "yes"
+        requestPrompted: false,     // cegah prompt permintaan koneksi ganda
+        activePeerId: '',           // peerId sesi aktif yang sudah disetujui
+        historyLoadPromise: null,
+        promptTimer: null,
+        heldLockRelease: null,
+        activeObjectUrls: new Set(),
+        incomingTransfers: new Map(),
+        isSendingMedia: false,
+        totalBytes: 0,
+        textEncoder: new TextEncoder()
+      };
+
+      // Cache DOM elements
+      const el = {
+        storageValue: document.getElementById('storageValue'),
+        clearStorageBtn: document.getElementById('clearStorageBtn'),
+        myPeerId: document.getElementById('myPeerId'),
+        copyIdBtn: document.getElementById('copyIdBtn'),
+        peerIdInput: document.getElementById('peerIdInput'),
+        connectBtn: document.getElementById('connectBtn'),
+        statusBadge: document.getElementById('statusBadge'),
+        statusText: document.getElementById('statusText'),
+        chatArea: document.getElementById('chatArea'),
+        transferBar: document.getElementById('transferBar'),
+        transferText: document.getElementById('transferText'),
+        transferFill: document.getElementById('transferFill'),
+        transferPct: document.getElementById('transferPct'),
+        mediaFileInput: document.getElementById('mediaFileInput'),
+        mediaBtn: document.getElementById('mediaBtn'),
+        messageInput: document.getElementById('messageInput'),
+        sendBtn: document.getElementById('sendBtn'),
+        confirmModal: document.getElementById('confirmModal'),
+        confirmDesc: document.getElementById('confirmDesc'),
+        cancelClearBtn: document.getElementById('cancelClearBtn'),
+        confirmClearBtn: document.getElementById('confirmClearBtn'),
+        lightboxModal: document.getElementById('lightboxModal'),
+        lightboxImg: document.getElementById('lightboxImg'),
+        lightboxCloseBtn: document.getElementById('lightboxCloseBtn')
+      };
+
+      // ==================== UTILITY HELPERS ====================
+      function generateShortId() {
+        const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+        const bytes = new Uint8Array(5);
+        if (window.crypto && window.crypto.getRandomValues) {
+          window.crypto.getRandomValues(bytes);
+        } else {
+          for (let i = 0; i < bytes.length; i++) {
+            bytes[i] = Math.floor(Math.random() * 256);
+          }
+        }
+        let suffix = '';
+        for (let i = 0; i < bytes.length; i++) {
+          suffix += chars[bytes[i] % chars.length];
+        }
+        return `term-${suffix}`;
+      }
+
+      function isValidPeerId(id) {
+        return typeof id === 'string' && /^[a-zA-Z0-9_-]{3,48}$/.test(id);
+      }
+
+      function releasePeerIdLock() {
+        if (typeof state.heldLockRelease === 'function') {
+          state.heldLockRelease();
+          state.heldLockRelease = null;
+        }
+      }
+
+      function tryAcquireIdLock(id) {
+        if (!navigator.locks || typeof navigator.locks.request !== 'function') {
+          return Promise.resolve(true);
+        }
+        return new Promise((resolve) => {
+          navigator.locks.request(`adadeh-peer-id:${id}`, { ifAvailable: true }, (lock) => {
+            if (!lock) {
+              resolve(false);
+              return;
+            }
+            return new Promise((release) => {
+              state.heldLockRelease = release;
+              resolve(true);
+            });
+          }).catch(() => resolve(true));
+        });
+      }
+
+      // Gunakan ID stabil per tab (refresh tetap sama) & klaim ulang ID utama saat tab lama sudah ditutup
+      async function resolveInitialPeerId() {
+        let sessionId = '';
+        let primaryId = '';
+        try { sessionId = sessionStorage.getItem(SESSION_ID_KEY) || ''; } catch (_) {}
+        try { primaryId = localStorage.getItem(PRIMARY_ID_KEY) || ''; } catch (_) {}
+
+        const candidates = [];
+        if (isValidPeerId(sessionId)) {
+          candidates.push({ id: sessionId, isPrimary: !primaryId || sessionId === primaryId });
+        }
+        if (isValidPeerId(primaryId) && primaryId !== sessionId) {
+          candidates.push({ id: primaryId, isPrimary: true });
+        }
+
+        for (const cand of candidates) {
+          const acquired = await tryAcquireIdLock(cand.id);
+          if (acquired) {
+            return cand;
+          }
+        }
+
+        const newId = generateShortId();
+        await tryAcquireIdLock(newId);
+        return { id: newId, isPrimary: !primaryId };
+      }
+
+      function doesRecordBelongToConversation(record, peerId, ownerId) {
+        if (!record || record.peerId !== peerId) return false;
+        if (!record.ownerId) return true; // kompatibilitas pesan lama sebelum ada ownerId
+        return !ownerId || record.ownerId === ownerId;
+      }
+
+      function doesRecordBelongToOwner(record, ownerId) {
+        if (!record) return false;
+        if (!record.ownerId) return true;
+        return !ownerId || record.ownerId === ownerId;
+      }
+
+      function generateMessageUid() {
+        if (window.crypto && window.crypto.randomUUID) {
+          return window.crypto.randomUUID();
+        }
+        return `msg-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+      }
+
+      function formatBytes(bytes) {
+        if (!bytes || bytes <= 0) return '0.0 KB';
+        if (bytes < 1024 * 1024) {
+          return `${Math.max(0.1, bytes / 1024).toFixed(1)} KB`;
+        }
+        return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+      }
+
+      function formatTime(ts) {
+        const d = new Date(ts || Date.now());
+        const hh = String(d.getHours()).padStart(2, '0');
+        const mm = String(d.getMinutes()).padStart(2, '0');
+        return `${hh}:${mm}`;
+      }
+
+      function sanitizeFilename(name) {
+        const raw = typeof name === 'string' && name.trim() ? name.trim() : 'media';
+        return raw.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 120);
+      }
+
+      function calcRecordBytes(record) {
+        if (!record) return 0;
+        if (record.type === 'media') {
+          if (record.blob instanceof Blob) return record.blob.size;
+          return Number(record.size) || 0;
+        }
+        return state.textEncoder.encode(record.text || '').length;
+      }
+
+      function isSupportedMediaMime(mime) {
+        return typeof mime === 'string' && (mime.startsWith('image/') || mime.startsWith('video/'));
+      }
+
+      function isCompressibleImageMime(mime) {
+        return typeof mime === 'string'
+          && mime.startsWith('image/')
+          && mime !== 'image/gif'
+          && mime !== 'image/svg+xml';
+      }
+
+      function calcResizedDimensions(width, height, maxDim = MAX_IMAGE_DIM) {
+        if (!width || !height || width <= 0 || height <= 0) {
+          return { width: 0, height: 0, resized: false };
+        }
+        if (width <= maxDim && height <= maxDim) {
+          return { width, height, resized: false };
+        }
+        const scale = Math.min(maxDim / width, maxDim / height);
+        return {
+          width: Math.max(1, Math.round(width * scale)),
+          height: Math.max(1, Math.round(height * scale)),
+          resized: true
+        };
+      }
+
+      function replaceFileExt(filename, newMime) {
+        const extMap = {
+          'image/jpeg': '.jpg',
+          'image/webp': '.webp',
+          'image/png': '.png'
+        };
+        const ext = extMap[newMime];
+        if (!ext) return filename;
+        const stripped = filename.replace(/\.[^.]+$/, '');
+        return `${stripped || 'image'}${ext}`;
+      }
+
+      async function loadImageDrawable(file) {
+        if (typeof createImageBitmap === 'function') {
+          try {
+            const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+            return {
+              drawable: bitmap,
+              width: bitmap.width,
+              height: bitmap.height,
+              cleanup: () => {
+                try { bitmap.close(); } catch (_) {}
+              }
+            };
+          } catch (_) {
+            // fallback ke HTMLImageElement jika createImageBitmap gagal
+          }
+        }
+
+        return new Promise((resolve, reject) => {
+          const objectUrl = URL.createObjectURL(file);
+          const img = new Image();
+          img.onload = () => {
+            resolve({
+              drawable: img,
+              width: img.naturalWidth || img.width,
+              height: img.naturalHeight || img.height,
+              cleanup: () => {
+                try { URL.revokeObjectURL(objectUrl); } catch (_) {}
+              }
+            });
+          };
+          img.onerror = () => {
+            try { URL.revokeObjectURL(objectUrl); } catch (_) {}
+            reject(new Error('gagal mendekode file gambar.'));
+          };
+          img.src = objectUrl;
+        });
+      }
+
+      function canvasToBlobAsync(canvas, mime, quality) {
+        return new Promise((resolve) => {
+          canvas.toBlob((blob) => resolve(blob), mime, quality);
+        });
+      }
+
+      async function compressAndResizeImage(file) {
+        const img = await loadImageDrawable(file);
+        try {
+          const dims = calcResizedDimensions(img.width, img.height, MAX_IMAGE_DIM);
+          if (!dims.width || !dims.height) {
+            throw new Error('dimensi gambar tidak valid.');
+          }
+
+          const canvas = document.createElement('canvas');
+          canvas.width = dims.width;
+          canvas.height = dims.height;
+
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            throw new Error('canvas 2D tidak tersedia.');
+          }
+
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+
+          const sourceMime = (file.type || '').toLowerCase();
+          const preferredMime = (sourceMime === 'image/jpeg' || sourceMime === 'image/jpg')
+            ? 'image/jpeg'
+            : 'image/webp';
+
+          if (preferredMime === 'image/jpeg') {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, dims.width, dims.height);
+          }
+          ctx.drawImage(img.drawable, 0, 0, dims.width, dims.height);
+
+          let outMime = preferredMime;
+          let outBlob = await canvasToBlobAsync(canvas, outMime, IMAGE_COMPRESS_QUALITY);
+
+          // Fallback ke JPEG jika browser tidak mendukung encoding WebP (mis. menghasilkan image/png tanpa kompresi lossy)
+          if (!outBlob || (outMime === 'image/webp' && outBlob.type !== 'image/webp')) {
+            outMime = 'image/jpeg';
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, dims.width, dims.height);
+            ctx.drawImage(img.drawable, 0, 0, dims.width, dims.height);
+            outBlob = await canvasToBlobAsync(canvas, outMime, IMAGE_COMPRESS_QUALITY);
+          }
+
+          if (!outBlob || outBlob.size <= 0) {
+            throw new Error('gagal mengompresi gambar.');
+          }
+
+          // Jika tidak di-resize dan hasil kompresi lebih besar dari file asli, pertahankan file asli
+          if (!dims.resized && outBlob.size >= file.size) {
+            return {
+              blob: file,
+              mime: file.type,
+              name: sanitizeFilename(file.name),
+              origWidth: img.width,
+              origHeight: img.height,
+              width: img.width,
+              height: img.height,
+              resized: false,
+              compressed: false
+            };
+          }
+
+          const finalMime = outBlob.type || outMime;
+          const origName = sanitizeFilename(file.name);
+          const finalName = finalMime === sourceMime ? origName : replaceFileExt(origName, finalMime);
+
+          return {
+            blob: outBlob,
+            mime: finalMime,
+            name: finalName,
+            origWidth: img.width,
+            origHeight: img.height,
+            width: dims.width,
+            height: dims.height,
+            resized: dims.resized,
+            compressed: true
+          };
+        } finally {
+          img.cleanup();
+        }
+      }
+
+      function trackObjectUrl(blob) {
+        const url = URL.createObjectURL(blob);
+        state.activeObjectUrls.add(url);
+        return url;
+      }
+
+      function revokeAllObjectUrls() {
+        for (const url of state.activeObjectUrls) {
+          try {
+            URL.revokeObjectURL(url);
+          } catch (_) {
+            // abaikan jika sudah dicabut
+          }
+        }
+        state.activeObjectUrls.clear();
+      }
+
+      // Konversi chunk WebRTC menjadi Uint8Array secara aman lintas browser
+      async function normalizeBinaryChunk(chunk) {
+        if (chunk instanceof Uint8Array) return chunk;
+        if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+        if (ArrayBuffer.isView(chunk)) {
+          return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        }
+        if (chunk instanceof Blob) {
+          const buf = await chunk.arrayBuffer();
+          return new Uint8Array(buf);
+        }
+        throw new Error('Format chunk media tidak valid.');
+      }
+
+      // ==================== INDEXEDDB ====================
+      function openDatabase() {
+        return new Promise((resolve, reject) => {
+          if (!('indexedDB' in window)) {
+            reject(new Error('Browser ini tidak mendukung IndexedDB.'));
+            return;
+          }
+
+          const request = indexedDB.open(DB_NAME, DB_VERSION);
+
+          request.onupgradeneeded = (event) => {
+            const db = event.target.result;
+            let store;
+            if (!db.objectStoreNames.contains(STORE_NAME)) {
+              store = db.createObjectStore(STORE_NAME, {
+                keyPath: 'seq',
+                autoIncrement: true
+              });
+            } else {
+              store = event.target.transaction.objectStore(STORE_NAME);
+            }
+            if (!store.indexNames.contains('timestamp')) {
+              store.createIndex('timestamp', 'timestamp', { unique: false });
+            }
+            if (!store.indexNames.contains('peerId')) {
+              store.createIndex('peerId', 'peerId', { unique: false });
+            }
+          };
+
+          request.onsuccess = (event) => {
+            const db = event.target.result;
+            db.onversionchange = () => {
+              try { db.close(); } catch (_) {}
+              if (state.db === db) state.db = null;
+            };
+            resolve(db);
+          };
+          request.onerror = () => reject(request.error || new Error('Gagal membuka IndexedDB.'));
+          request.onblocked = () => reject(new Error('IndexedDB sedang diblokir oleh tab lain.'));
+        });
+      }
+
+      function dbSaveMessage(record) {
+        return new Promise((resolve, reject) => {
+          if (!state.db) {
+            reject(new Error('IndexedDB belum siap.'));
+            return;
+          }
+          const tx = state.db.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+          const req = store.add(record);
+
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => reject(req.error || new Error('Gagal menyimpan pesan ke IndexedDB.'));
+        });
+      }
+
+      function dbGetAllMessages() {
+        return new Promise((resolve, reject) => {
+          if (!state.db) {
+            resolve([]);
+            return;
+          }
+          const tx = state.db.transaction(STORE_NAME, 'readonly');
+          const store = tx.objectStore(STORE_NAME);
+          const req = store.getAll();
+
+          req.onsuccess = () => {
+            const rows = Array.isArray(req.result) ? req.result : [];
+            rows.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0) || (a.seq || 0) - (b.seq || 0));
+            resolve(rows);
+          };
+          req.onerror = () => reject(req.error || new Error('Gagal membaca riwayat dari IndexedDB.'));
+        });
+      }
+
+      function dbGetMessagesByPeer(peerId, ownerId) {
+        return new Promise((resolve, reject) => {
+          if (!state.db || !peerId) {
+            resolve([]);
+            return;
+          }
+          const tx = state.db.transaction(STORE_NAME, 'readonly');
+          const store = tx.objectStore(STORE_NAME);
+          const req = store.indexNames.contains('peerId')
+            ? store.index('peerId').getAll(peerId)
+            : store.getAll();
+
+          req.onsuccess = () => {
+            const rows = Array.isArray(req.result) ? req.result : [];
+            const filtered = rows.filter((rec) => doesRecordBelongToConversation(rec, peerId, ownerId));
+            filtered.sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0) || (a.seq || 0) - (b.seq || 0));
+            resolve(filtered);
+          };
+          req.onerror = () => reject(req.error || new Error('Gagal membaca riwayat peer dari IndexedDB.'));
+        });
+      }
+
+      function dbClearAll() {
+        return new Promise((resolve, reject) => {
+          if (!state.db) {
+            reject(new Error('IndexedDB belum siap.'));
+            return;
+          }
+          const tx = state.db.transaction(STORE_NAME, 'readwrite');
+          const store = tx.objectStore(STORE_NAME);
+          const req = store.clear();
+
+          req.onsuccess = () => resolve();
+          req.onerror = () => reject(req.error || new Error('Gagal mengosongkan IndexedDB.'));
+        });
+      }
+
+      // Hitung ulang total ukuran data teks + Blob media langsung dari IndexedDB
+      async function refreshStorageUsage() {
+        try {
+          const all = await dbGetAllMessages();
+          let total = 0;
+          for (const rec of all) {
+            total += calcRecordBytes(rec);
+          }
+          state.totalBytes = total;
+          el.storageValue.textContent = formatBytes(total);
+        } catch (err) {
+          console.error('[IndexedDB] Gagal menghitung storage:', err);
+          el.storageValue.textContent = formatBytes(state.totalBytes);
+        }
+      }
+
+      // ==================== RENDER UI & STORAGE ====================
+      function scrollToBottom() {
+        el.chatArea.scrollTop = el.chatArea.scrollHeight;
+      }
+
+      function setStatus(newStatus, customLabel = '') {
+        state.status = newStatus;
+        el.statusBadge.dataset.state = newStatus;
+        el.statusText.textContent = customLabel || newStatus;
+
+        if (newStatus === 'connected') {
+          el.connectBtn.textContent = 'disconnect';
+          el.connectBtn.disabled = false;
+          el.peerIdInput.disabled = true;
+        } else if (newStatus === 'connecting') {
+          el.connectBtn.textContent = state.connRole === 'incoming' ? 'reject' : 'cancel';
+          el.connectBtn.disabled = false;
+          el.peerIdInput.disabled = true;
+        } else {
+          el.connectBtn.textContent = 'connect';
+          el.connectBtn.disabled = false;
+          el.peerIdInput.disabled = false;
+        }
+      }
+
+      function showTransferProgress(label, percent) {
+        const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+        el.transferBar.classList.add('is-active');
+        el.transferText.textContent = label;
+        el.transferFill.style.width = `${clamped}%`;
+        el.transferPct.textContent = `${clamped}%`;
+      }
+
+      function hideTransferProgress() {
+        el.transferBar.classList.remove('is-active');
+        el.transferFill.style.width = '0%';
+        el.transferPct.textContent = '0%';
+      }
+
+      function logSystem(text, variant = '') {
+        const row = document.createElement('div');
+        row.className = 'log-entry log-system';
+        if (variant === 'error') row.classList.add('is-error');
+        if (variant === 'accent') row.classList.add('is-accent');
+        if (variant === 'info') row.classList.add('is-info');
+        row.textContent = text;
+        el.chatArea.appendChild(row);
+        scrollToBottom();
+      }
+
+      function appendTextWithLinks(container, text) {
+        const urlRegex = /(https?:\/\/[^\s<]+)/g;
+        let lastIndex = 0;
+        let match;
+
+        while ((match = urlRegex.exec(text)) !== null) {
+          if (match.index > lastIndex) {
+            container.appendChild(document.createTextNode(text.slice(lastIndex, match.index)));
+          }
+          const link = document.createElement('a');
+          link.href = match[1];
+          link.textContent = match[1];
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          container.appendChild(link);
+          lastIndex = urlRegex.lastIndex;
+        }
+
+        if (lastIndex < text.length) {
+          container.appendChild(document.createTextNode(text.slice(lastIndex)));
+        }
+      }
+
+      function renderMessage(record, shouldScroll = true) {
+        const isMe = record.sender === 'me';
+        const row = document.createElement('div');
+        row.className = `log-entry msg-line ${isMe ? 'sender-me' : 'sender-peer'}`;
+
+        const timeEl = document.createElement('span');
+        timeEl.className = 'msg-meta-time';
+        timeEl.textContent = formatTime(record.timestamp);
+
+        const promptEl = document.createElement('span');
+        promptEl.className = 'msg-prompt';
+        promptEl.textContent = isMe ? '[me]$' : '[peer]$';
+        if (record.peerId) {
+          promptEl.title = isMe ? `anda (${state.myId || 'local'})` : `peer (${record.peerId})`;
+        }
+
+        const bodyEl = document.createElement('div');
+        bodyEl.className = 'msg-body';
+
+        if (record.type === 'media' && record.blob instanceof Blob) {
+          const mediaWrap = document.createElement('div');
+          mediaWrap.className = 'media-block';
+
+          const objectUrl = trackObjectUrl(record.blob);
+          const safeName = sanitizeFilename(record.name);
+          const mime = record.mime || record.blob.type || '';
+
+          if (mime.startsWith('image/')) {
+            const img = document.createElement('img');
+            img.src = objectUrl;
+            img.alt = safeName;
+            img.className = 'media-frame';
+            img.loading = 'lazy';
+            img.addEventListener('click', () => openLightbox(objectUrl, safeName));
+            img.addEventListener('load', () => {
+              if (shouldScroll) scrollToBottom();
+            });
+            mediaWrap.appendChild(img);
+          } else if (mime.startsWith('video/')) {
+            const video = document.createElement('video');
+            video.src = objectUrl;
+            video.controls = true;
+            video.playsInline = true;
+            video.preload = 'metadata';
+            video.className = 'media-frame';
+            mediaWrap.appendChild(video);
+          } else {
+            const fallback = document.createElement('span');
+            fallback.className = 'log-system is-error';
+            fallback.textContent = `// format media tidak didukung: ${safeName}`;
+            mediaWrap.appendChild(fallback);
+          }
+
+          const caption = document.createElement('div');
+          caption.className = 'media-caption';
+
+          const meta = document.createElement('span');
+          meta.textContent = `[${safeName} · ${formatBytes(record.blob.size)}]`;
+          caption.appendChild(meta);
+
+          const saveLink = document.createElement('a');
+          saveLink.href = objectUrl;
+          saveLink.download = safeName;
+          saveLink.className = 'media-save-link';
+          saveLink.textContent = '[save]';
+          caption.appendChild(saveLink);
+
+          mediaWrap.appendChild(caption);
+          bodyEl.appendChild(mediaWrap);
+        } else {
+          const textEl = document.createElement('span');
+          textEl.className = 'msg-text';
+          appendTextWithLinks(textEl, String(record.text || ''));
+          bodyEl.appendChild(textEl);
+        }
+
+        row.appendChild(timeEl);
+        row.appendChild(promptEl);
+        row.appendChild(bodyEl);
+        el.chatArea.appendChild(row);
+
+        if (shouldScroll) scrollToBottom();
+      }
+
+      async function saveAndRenderMessage(record) {
+        let saved = false;
+        try {
+          await dbSaveMessage(record);
+          saved = true;
+        } catch (err) {
+          logSystem(`// peringatan: pesan tidak tersimpan di IndexedDB (${err.message})`, 'error');
+        }
+        renderMessage(record, true);
+        if (saved) {
+          state.totalBytes += calcRecordBytes(record);
+          el.storageValue.textContent = formatBytes(state.totalBytes);
+        }
+      }
+
+      function renderBootBanner() {
+        logSystem(
+          `// ${APP_NAME} v1.0 — Peer-to-Peer Terminal Chat (tanpa backend)\n` +
+          `// riwayat chat & media disimpan lokal di IndexedDB browser Anda.\n` +
+          `// ketik /help untuk melihat daftar command terminal.`
+        );
+      }
+
+      async function renderBootSummary() {
+        el.chatArea.innerHTML = '';
+        revokeAllObjectUrls();
+        renderBootBanner();
+
+        try {
+          const all = await dbGetAllMessages();
+          let total = 0;
+          const peerCounts = new Map();
+
+          for (const rec of all) {
+            total += calcRecordBytes(rec);
+            if (doesRecordBelongToOwner(rec, state.myId) && rec.peerId) {
+              peerCounts.set(rec.peerId, (peerCounts.get(rec.peerId) || 0) + 1);
+            }
+          }
+
+          state.totalBytes = total;
+          el.storageValue.textContent = formatBytes(total);
+
+          if (peerCounts.size > 0) {
+            let ownedTotal = 0;
+            const entries = Array.from(peerCounts.entries()).map(([pid, count]) => {
+              ownedTotal += count;
+              return `${pid}: ${count}`;
+            });
+            const preview = entries.slice(0, 5).join(', ') + (entries.length > 5 ? ', ...' : '');
+            logSystem(
+              `// tersimpan ${ownedTotal} pesan dengan ${peerCounts.size} peer (${preview}).\n` +
+              `// connect ke peer untuk memuat riwayat chat spesifik tersebut.`,
+              'info'
+            );
+          }
+        } catch (err) {
+          logSystem(`// error: gagal memuat ringkasan IndexedDB: ${err.message}`, 'error');
+        }
+      }
+
+      async function loadHistoryForPeer(peerId, conn) {
+        try {
+          const messages = await dbGetMessagesByPeer(peerId, state.myId);
+          if (state.conn !== conn || !state.approved) return;
+
+          el.chatArea.innerHTML = '';
+          revokeAllObjectUrls();
+
+          renderBootBanner();
+          logSystem(`// terhubung langsung (P2P) dengan ${peerId}`, 'accent');
+
+          if (messages.length > 0) {
+            logSystem(`// memuat ${messages.length} riwayat chat dengan ${peerId}...`, 'info');
+            for (const rec of messages) {
+              renderMessage(rec, false);
+            }
+            scrollToBottom();
+          } else {
+            logSystem(`// belum ada riwayat chat dengan ${peerId}.`);
+          }
+
+          await refreshStorageUsage();
+        } catch (err) {
+          if (state.conn !== conn || !state.approved) return;
+          el.chatArea.innerHTML = '';
+          revokeAllObjectUrls();
+          renderBootBanner();
+          logSystem(`// terhubung langsung (P2P) dengan ${peerId}`, 'accent');
+          logSystem(`// error: gagal memuat riwayat chat dengan ${peerId}: ${err.message}`, 'error');
+        }
+      }
+
+      function autoResizeTextarea() {
+        el.messageInput.style.height = 'auto';
+        el.messageInput.style.height = `${Math.min(el.messageInput.scrollHeight, 120)}px`;
+      }
+
+      function openLightbox(src, alt) {
+        el.lightboxImg.src = src;
+        el.lightboxImg.alt = alt || 'Pratinjau gambar';
+        el.lightboxModal.classList.add('is-open');
+      }
+
+      function closeLightbox() {
+        el.lightboxModal.classList.remove('is-open');
+        el.lightboxImg.src = '';
+      }
+
+      function openConfirmClearModal() {
+        el.confirmDesc.textContent =
+          `Hapus permanen seluruh riwayat chat teks dan file media (${formatBytes(state.totalBytes)}) dari IndexedDB browser ini? Tindakan ini tidak dapat dibatalkan.`;
+        el.confirmModal.classList.add('is-open');
+        el.cancelClearBtn.focus();
+      }
+
+      function closeConfirmClearModal() {
+        el.confirmModal.classList.remove('is-open');
+      }
+
+      async function executeClearStorage() {
+        closeConfirmClearModal();
+        try {
+          await dbClearAll();
+          revokeAllObjectUrls();
+          el.chatArea.innerHTML = '';
+          state.totalBytes = 0;
+          el.storageValue.textContent = '0.0 KB';
+          logSystem('// semua data chat & media di IndexedDB telah dihapus. storage direset ke 0.0 KB.', 'accent');
+        } catch (err) {
+          logSystem(`// error: gagal membersihkan storage: ${err.message}`, 'error');
+        }
+      }
+
+      // ==================== COMMAND HANDLER ====================
+      function handleCommand(rawInput) {
+        const parts = rawInput.trim().split(/\s+/);
+        const cmd = parts[0].toLowerCase();
+
+        switch (cmd) {
+          case '/help':
+            logSystem(
+              `// daftar command terminal ${APP_NAME}:\n` +
+              `//   /help   → menampilkan daftar command yang tersedia\n` +
+              `//   /clear  → membersihkan layar chat sementara (IndexedDB tetap aman)\n` +
+              `//   /id     → menampilkan ulang ID chat milik Anda\n` +
+              `// saat ada permintaan koneksi masuk, balas "yes" untuk menerima atau "no" untuk menolak.\n` +
+              `// setelah terhubung, riwayat chat dengan peer tersebut akan dimuat otomatis.`,
+              'info'
+            );
+            return true;
+
+          case '/clear':
+            revokeAllObjectUrls();
+            el.chatArea.innerHTML = '';
+            logSystem('// layar chat dibersihkan sementara. data di IndexedDB tetap tersimpan (refresh untuk memuat ulang).');
+            return true;
+
+          case '/id':
+            if (state.myId) {
+              logSystem(`// id anda: ${state.myId}`, 'accent');
+            } else {
+              logSystem('// id belum siap. menunggu koneksi ke signaling server PeerJS...', 'error');
+            }
+            return true;
+
+          default:
+            logSystem(`// error: command tidak dikenal "${cmd}". ketik /help untuk daftar command.`, 'error');
+            return true;
+        }
+      }
+
+      // ==================== PEERJS (P2P + CHUNKED MEDIA) ====================
+      function initPeer(customId) {
+        if (typeof Peer === 'undefined') {
+          el.myPeerId.textContent = 'unavailable';
+          setStatus('offline');
+          logSystem('// error: gagal memuat PeerJS dari CDN. periksa koneksi internet lalu refresh halaman.', 'error');
+          return;
+        }
+
+        if (state.peer) {
+          try {
+            state.peer.destroy();
+          } catch (_) {
+            // abaikan
+          }
+          state.peer = null;
+        }
+
+        const candidateId = customId || generateShortId();
+        el.myPeerId.textContent = 'connecting...';
+        el.copyIdBtn.disabled = true;
+
+        const peer = new Peer(candidateId, PEER_CONFIG);
+        state.peer = peer;
+
+        peer.on('open', (id) => {
+          state.myId = id;
+          state.idRetries = 0;
+          try { sessionStorage.setItem(SESSION_ID_KEY, id); } catch (_) {}
+          if (state.isPrimaryId) {
+            try { localStorage.setItem(PRIMARY_ID_KEY, id); } catch (_) {}
+          }
+          el.myPeerId.textContent = id;
+          el.copyIdBtn.disabled = false;
+          logSystem(`// peer siap. id anda: ${id}`, 'accent');
+          if (state.status !== 'connected' && state.status !== 'connecting') {
+            setStatus('offline');
+          }
+        });
+
+        peer.on('connection', (incomingConn) => {
+          // Tolak koneksi baru jika sedang terhubung atau sedang memproses permintaan lain
+          if (state.conn && (state.conn.open || state.status === 'connecting')) {
+            incomingConn.on('open', () => {
+              try {
+                incomingConn.send({ type: 'system', text: 'Peer sedang sibuk dengan sesi atau permintaan lain.' });
+              } catch (_) {
+                // abaikan jika sudah tertutup
+              }
+              setTimeout(() => {
+                try { incomingConn.close(); } catch (_) {}
+              }, 150);
+            });
+            logSystem(`// koneksi masuk dari ${incomingConn.peer} ditolak (sedang sibuk dengan ${state.conn.peer}).`);
+            return;
+          }
+
+          if (state.conn) {
+            cleanupConnection();
+          }
+
+          state.conn = incomingConn;
+          state.connRole = 'incoming';
+          state.approved = false;
+          state.requestPrompted = false;
+          state.activePeerId = '';
+          el.messageInput.placeholder = PENDING_REPLY_PLACEHOLDER;
+          setStatus('connecting', 'pending');
+          bindConnection(incomingConn);
+        });
+
+        peer.on('disconnected', () => {
+          if (state.status !== 'connected') {
+            setStatus('disconnected');
+          }
+          logSystem('// peringatan: terputus dari signaling server PeerJS. mencoba menyambung ulang...', 'error');
+          if (peer && !peer.destroyed) {
+            setTimeout(() => {
+              if (peer && !peer.destroyed && peer.disconnected) {
+                try {
+                  peer.reconnect();
+                } catch (_) {
+                  // abaikan
+                }
+              }
+            }, 2000);
+          }
+        });
+
+        peer.on('error', (err) => {
+          const type = err && err.type ? err.type : 'unknown';
+
+          if (type === 'unavailable-id' && state.idRetries < MAX_ID_RETRIES) {
+            state.idRetries += 1;
+            logSystem(`// id bentrok, membuat id baru (${state.idRetries}/${MAX_ID_RETRIES})...`);
+            releasePeerIdLock();
+            const nextId = generateShortId();
+            tryAcquireIdLock(nextId).then(() => initPeer(nextId));
+            return;
+          }
+
+          let humanMsg = err && err.message ? err.message : 'terjadi kesalahan koneksi.';
+          if (type === 'peer-unavailable') {
+            humanMsg = 'ID teman tidak ditemukan atau sedang offline.';
+            if (state.status === 'connecting' && state.connRole === 'outgoing') {
+              cleanupConnection();
+              setStatus('offline');
+            }
+          } else if (type === 'invalid-id') {
+            humanMsg = 'format ID tidak valid.';
+          } else if (type === 'network' || type === 'server-error' || type === 'socket-error') {
+            humanMsg = 'gagal terhubung ke signaling server PeerJS. periksa koneksi internet.';
+            if (state.status === 'connecting') setStatus('disconnected');
+          } else if (type === 'browser-incompatible') {
+            humanMsg = 'browser ini tidak mendukung WebRTC DataChannel.';
+          }
+
+          logSystem(`// error [${type}]: ${humanMsg}`, 'error');
+        });
+      }
+
+      function clearPromptTimer() {
+        if (state.promptTimer) {
+          clearTimeout(state.promptTimer);
+          state.promptTimer = null;
+        }
+      }
+
+      function promptIncomingRequest(peerId) {
+        if (state.requestPrompted) return;
+        state.requestPrompted = true;
+        clearPromptTimer();
+        logSystem(
+          `// ${peerId} ingin connect dengan Anda. balas "yes" di chat untuk menerima atau "no" untuk menolak.`,
+          'info'
+        );
+        el.messageInput.focus();
+      }
+
+      function resetConnectionState() {
+        clearPromptTimer();
+        state.conn = null;
+        state.connRole = '';
+        state.approved = false;
+        state.requestPrompted = false;
+        state.activePeerId = '';
+        state.historyLoadPromise = null;
+        state.incomingTransfers.clear();
+        el.messageInput.placeholder = DEFAULT_MESSAGE_PLACEHOLDER;
+        hideTransferProgress();
+      }
+
+      function closeConnDeferred(conn, delayMs = 150) {
+        if (!conn) return;
+        setTimeout(() => {
+          try { conn.close(); } catch (_) {}
+        }, delayMs);
+      }
+
+      function finalizeConnection(conn) {
+        if (!conn || state.conn !== conn || state.approved) return;
+        clearPromptTimer();
+        state.approved = true;
+        state.activePeerId = conn.peer;
+        el.messageInput.placeholder = DEFAULT_MESSAGE_PLACEHOLDER;
+        el.peerIdInput.value = conn.peer;
+        setStatus('connected');
+
+        const loadPromise = loadHistoryForPeer(conn.peer, conn).finally(() => {
+          if (state.historyLoadPromise === loadPromise) {
+            state.historyLoadPromise = null;
+          }
+        });
+        state.historyLoadPromise = loadPromise;
+        el.messageInput.focus();
+      }
+
+      function acceptIncomingConnection() {
+        const conn = state.conn;
+        if (!conn || state.connRole !== 'incoming' || state.approved) return;
+        if (!conn.open) {
+          logSystem(`// error: koneksi dari ${conn.peer} belum siap atau sudah terputus.`, 'error');
+          cleanupConnection();
+          setStatus('offline');
+          return;
+        }
+        try {
+          conn.send({
+            type: 'connect-accept',
+            from: state.myId,
+            timestamp: Date.now()
+          });
+          finalizeConnection(conn);
+        } catch (err) {
+          logSystem(`// error menerima koneksi dari ${conn.peer}: ${err.message}`, 'error');
+          cleanupConnection();
+          setStatus('offline');
+        }
+      }
+
+      function rejectIncomingConnection() {
+        const conn = state.conn;
+        if (!conn || state.connRole !== 'incoming' || state.approved) return;
+        const targetPeer = conn.peer;
+        try {
+          if (conn.open) {
+            conn.send({
+              type: 'connect-reject',
+              from: state.myId,
+              timestamp: Date.now()
+            });
+          }
+        } catch (_) {
+          // abaikan jika sudah tertutup
+        }
+        resetConnectionState();
+        setStatus('offline');
+        closeConnDeferred(conn);
+        logSystem(`// permintaan koneksi dari ${targetPeer} ditolak.`);
+      }
+
+      function cancelOutgoingConnection() {
+        const conn = state.conn;
+        if (!conn || state.connRole !== 'outgoing' || state.approved) return;
+        const targetPeer = conn.peer;
+        try {
+          if (conn.open) {
+            conn.send({
+              type: 'connect-cancel',
+              from: state.myId,
+              timestamp: Date.now()
+            });
+          }
+        } catch (_) {
+          // abaikan jika sudah tertutup
+        }
+        resetConnectionState();
+        setStatus('offline');
+        closeConnDeferred(conn);
+        logSystem(`// permintaan koneksi ke ${targetPeer} dibatalkan.`);
+      }
+
+      function bindConnection(conn) {
+        state.conn = conn;
+
+        conn.on('open', () => {
+          if (state.conn !== conn) return;
+
+          if (state.connRole === 'outgoing') {
+            setStatus('connecting', 'waiting');
+            try {
+              conn.send({
+                type: 'connect-request',
+                from: state.myId,
+                timestamp: Date.now()
+              });
+              logSystem(
+                `// permintaan koneksi terkirim ke ${conn.peer}. menunggu balasan "yes" di chat...`,
+                'info'
+              );
+            } catch (err) {
+              logSystem(`// error mengirim permintaan koneksi: ${err.message}`, 'error');
+              cleanupConnection();
+              setStatus('offline');
+            }
+          } else if (state.connRole === 'incoming') {
+            setStatus('connecting', 'pending');
+            if (!state.requestPrompted) {
+              clearPromptTimer();
+              state.promptTimer = setTimeout(() => {
+                if (state.conn === conn && state.connRole === 'incoming' && !state.approved) {
+                  promptIncomingRequest(conn.peer);
+                }
+              }, 600);
+            }
+          }
+        });
+
+        conn.on('data', (payload) => {
+          handleIncomingData(payload, conn).catch((err) => {
+            logSystem(`// error memproses data masuk: ${err.message}`, 'error');
+            hideTransferProgress();
+          });
+        });
+
+        conn.on('close', () => {
+          if (state.conn !== conn) return;
+          const closedPeer = conn.peer;
+          const wasApproved = state.approved;
+          const prevRole = state.connRole;
+          resetConnectionState();
+          setStatus('disconnected');
+          if (wasApproved) {
+            logSystem(`// koneksi dengan ${closedPeer} terputus.`, 'error');
+          } else if (prevRole === 'outgoing') {
+            logSystem(`// koneksi dengan ${closedPeer} ditutup sebelum disetujui.`, 'error');
+          } else {
+            logSystem(`// permintaan koneksi dari ${closedPeer} berakhir.`, 'info');
+          }
+        });
+
+        conn.on('error', (err) => {
+          if (state.conn !== conn) return;
+          logSystem(`// error koneksi P2P: ${err && err.message ? err.message : 'tidak diketahui'}`, 'error');
+          hideTransferProgress();
+        });
+      }
+
+      function cleanupConnection() {
+        const old = state.conn;
+        resetConnectionState();
+        if (old) {
+          try {
+            old.close();
+          } catch (_) {
+            // abaikan
+          }
+        }
+      }
+
+      function connectToPeer() {
+        if (state.status === 'connected') {
+          const target = state.conn ? state.conn.peer : '';
+          cleanupConnection();
+          setStatus('offline');
+          logSystem(target ? `// memutus koneksi dari ${target}.` : '// koneksi dibatalkan.');
+          return;
+        }
+
+        if (state.status === 'connecting') {
+          if (state.connRole === 'incoming' && !state.approved) {
+            rejectIncomingConnection();
+            return;
+          }
+          if (state.connRole === 'outgoing' && !state.approved) {
+            cancelOutgoingConnection();
+            return;
+          }
+          cleanupConnection();
+          setStatus('offline');
+          logSystem('// koneksi dibatalkan.');
+          return;
+        }
+
+        if (!state.peer || state.peer.destroyed || !state.myId) {
+          logSystem('// error: peer lokal belum siap. tunggu beberapa detik atau refresh halaman.', 'error');
+          return;
+        }
+
+        const targetId = el.peerIdInput.value.trim();
+        if (!targetId) {
+          logSystem('// error: masukkan ID teman terlebih dahulu.', 'error');
+          el.peerIdInput.focus();
+          return;
+        }
+        if (targetId === state.myId) {
+          logSystem('// error: tidak bisa terhubung ke ID milik sendiri.', 'error');
+          return;
+        }
+        if (!isValidPeerId(targetId)) {
+          logSystem('// error: format ID teman tidak valid (hanya huruf, angka, "-" atau "_").', 'error');
+          return;
+        }
+
+        state.connRole = 'outgoing';
+        state.approved = false;
+        state.requestPrompted = false;
+        state.activePeerId = '';
+        setStatus('connecting', 'connecting');
+        logSystem(`// mencoba terhubung ke ${targetId}...`, 'info');
+
+        try {
+          const conn = state.peer.connect(targetId, { reliable: true });
+          if (!conn) {
+            resetConnectionState();
+            setStatus('offline');
+            logSystem('// error: gagal membuat koneksi PeerJS.', 'error');
+            return;
+          }
+          bindConnection(conn);
+        } catch (err) {
+          resetConnectionState();
+          setStatus('offline');
+          logSystem(`// error: ${err.message}`, 'error');
+        }
+      }
+
+      async function handleIncomingData(payload, conn) {
+        if (!payload || typeof payload !== 'object') return;
+        const peerId = conn.peer;
+
+        switch (payload.type) {
+          case 'connect-request': {
+            if (conn !== state.conn || state.connRole !== 'incoming' || state.approved) return;
+            promptIncomingRequest(peerId);
+            return;
+          }
+
+          case 'connect-accept': {
+            if (conn !== state.conn || state.connRole !== 'outgoing' || state.approved) return;
+            finalizeConnection(conn);
+            return;
+          }
+
+          case 'connect-reject': {
+            if (conn !== state.conn || state.connRole !== 'outgoing' || state.approved) return;
+            resetConnectionState();
+            setStatus('offline');
+            closeConnDeferred(conn);
+            logSystem(`// ${peerId} menolak permintaan koneksi.`, 'error');
+            return;
+          }
+
+          case 'connect-cancel': {
+            if (conn !== state.conn || state.connRole !== 'incoming' || state.approved) return;
+            resetConnectionState();
+            setStatus('offline');
+            closeConnDeferred(conn);
+            logSystem(`// ${peerId} membatalkan permintaan koneksi.`, 'info');
+            return;
+          }
+
+          case 'system': {
+            if (payload.text) {
+              logSystem(`// [peer]: ${String(payload.text)}`, 'info');
+            }
+            return;
+          }
+
+          case 'text': {
+            if (conn !== state.conn || !state.approved) return;
+            const text = typeof payload.text === 'string' ? payload.text : '';
+            if (!text.trim()) return;
+            if (state.historyLoadPromise) await state.historyLoadPromise;
+            if (conn !== state.conn || !state.approved) return;
+            await saveAndRenderMessage({
+              uid: payload.uid || generateMessageUid(),
+              ownerId: state.myId,
+              sender: 'peer',
+              type: 'text',
+              text,
+              timestamp: Number(payload.timestamp) || Date.now(),
+              peerId
+            });
+            return;
+          }
+
+          case 'media-start': {
+            if (conn !== state.conn || !state.approved) return;
+            const totalSize = Number(payload.size) || 0;
+            const totalChunks = Number(payload.totalChunks) || 0;
+            const mime = String(payload.mime || '');
+            const name = sanitizeFilename(payload.name);
+
+            if (!isSupportedMediaMime(mime)) {
+              logSystem(`// error: peer mengirim tipe file tidak didukung (${name}).`, 'error');
+              return;
+            }
+            if (totalSize <= 0 || totalSize > MAX_MEDIA_BYTES || totalChunks <= 0) {
+              logSystem(`// error: ukuran file dari peer tidak valid atau melebihi ${formatBytes(MAX_MEDIA_BYTES)} (${name}).`, 'error');
+              return;
+            }
+
+            state.incomingTransfers.set(payload.transferId, {
+              transferId: payload.transferId,
+              name,
+              mime,
+              size: totalSize,
+              totalChunks,
+              receivedChunks: 0,
+              receivedBytes: 0,
+              chunks: new Array(totalChunks),
+              timestamp: Number(payload.timestamp) || Date.now(),
+              peerId
+            });
+
+            showTransferProgress(`// menerima ${name}...`, 0);
+            return;
+          }
+
+          case 'media-chunk': {
+            if (conn !== state.conn || !state.approved) return;
+            const transfer = state.incomingTransfers.get(payload.transferId);
+            if (!transfer) return;
+
+            const idx = Number(payload.index);
+            if (!Number.isInteger(idx) || idx < 0 || idx >= transfer.totalChunks) return;
+            if (transfer.chunks[idx]) return;
+
+            const bytes = await normalizeBinaryChunk(payload.data);
+            if (transfer.receivedBytes + bytes.byteLength > MAX_MEDIA_BYTES) {
+              state.incomingTransfers.delete(payload.transferId);
+              hideTransferProgress();
+              logSystem(`// error: data media dari peer melebihi batas ${formatBytes(MAX_MEDIA_BYTES)} (${transfer.name}).`, 'error');
+              return;
+            }
+            transfer.chunks[idx] = bytes;
+            transfer.receivedChunks += 1;
+            transfer.receivedBytes += bytes.byteLength;
+
+            const pct = (transfer.receivedChunks / transfer.totalChunks) * 100;
+            showTransferProgress(`// menerima ${transfer.name}...`, pct);
+            return;
+          }
+
+          case 'media-end': {
+            if (conn !== state.conn || !state.approved) return;
+            const transfer = state.incomingTransfers.get(payload.transferId);
+            if (!transfer) return;
+            state.incomingTransfers.delete(payload.transferId);
+
+            if (transfer.receivedChunks !== transfer.totalChunks) {
+              hideTransferProgress();
+              logSystem(`// error: transfer media "${transfer.name}" tidak lengkap.`, 'error');
+              return;
+            }
+
+            const blob = new Blob(transfer.chunks, { type: transfer.mime });
+            hideTransferProgress();
+
+            if (state.historyLoadPromise) await state.historyLoadPromise;
+            if (conn !== state.conn || !state.approved) return;
+
+            await saveAndRenderMessage({
+              uid: transfer.transferId,
+              ownerId: state.myId,
+              sender: 'peer',
+              type: 'media',
+              name: transfer.name,
+              mime: transfer.mime,
+              size: blob.size,
+              blob,
+              timestamp: transfer.timestamp,
+              peerId: transfer.peerId
+            });
+            return;
+          }
+
+          default:
+            break;
+        }
+      }
+
+      async function sendTextMessage(text) {
+        if (!state.conn || !state.conn.open || !state.approved) {
+          logSystem('// error: belum terhubung ke peer. masukkan ID teman lalu klik connect.', 'error');
+          return;
+        }
+
+        if (state.historyLoadPromise) await state.historyLoadPromise;
+        if (!state.conn || !state.conn.open || !state.approved) return;
+
+        const record = {
+          uid: generateMessageUid(),
+          ownerId: state.myId,
+          sender: 'me',
+          type: 'text',
+          text,
+          timestamp: Date.now(),
+          peerId: state.conn.peer
+        };
+
+        try {
+          state.conn.send({
+            type: 'text',
+            uid: record.uid,
+            text: record.text,
+            timestamp: record.timestamp
+          });
+          await saveAndRenderMessage(record);
+        } catch (err) {
+          logSystem(`// error mengirim pesan: ${err.message}`, 'error');
+        }
+      }
+
+      async function sendMediaFile(file) {
+        if (!file) return;
+
+        if (state.isSendingMedia) {
+          logSystem('// peringatan: tunggu hingga pengiriman file sebelumnya selesai.', 'error');
+          return;
+        }
+
+        if (!state.conn || !state.conn.open || !state.approved) {
+          logSystem('// error: belum terhubung ke peer (atau masih menunggu balasan "yes"). tidak dapat mengirim media.', 'error');
+          return;
+        }
+
+        if (!isSupportedMediaMime(file.type)) {
+          logSystem(`// error: hanya file gambar atau video yang didukung (${sanitizeFilename(file.name)}).`, 'error');
+          return;
+        }
+
+        if (file.size <= 0) {
+          logSystem('// error: file kosong tidak dapat dikirim.', 'error');
+          return;
+        }
+
+        const willCompressImage = isCompressibleImageMime(file.type);
+        if (!willCompressImage && file.size > MAX_MEDIA_BYTES) {
+          logSystem(
+            `// error: ukuran file "${sanitizeFilename(file.name)}" (${formatBytes(file.size)}) melebihi batas maksimal ${formatBytes(MAX_MEDIA_BYTES)}.`,
+            'error'
+          );
+          return;
+        }
+
+        state.isSendingMedia = true;
+        el.mediaBtn.disabled = true;
+
+        const targetPeerId = state.conn.peer;
+        let sendBlob = file;
+        let sendMime = file.type;
+        let safeName = sanitizeFilename(file.name);
+
+        try {
+          if (willCompressImage) {
+            const origSize = file.size;
+            try {
+              const result = await compressAndResizeImage(file);
+              sendBlob = result.blob;
+              sendMime = result.mime;
+              safeName = result.name;
+
+              const qualityPct = Math.round(IMAGE_COMPRESS_QUALITY * 100);
+              const ratioPct = Math.round(IMAGE_COMPRESS_RATIO * 100);
+              if (result.resized) {
+                logSystem(
+                  `// foto dikompresi (${ratioPct}%, kualitas ${qualityPct}%) & di-resize: ${result.origWidth}x${result.origHeight} → ${result.width}x${result.height} (${formatBytes(origSize)} → ${formatBytes(sendBlob.size)})`,
+                  'info'
+                );
+              } else if (result.compressed) {
+                logSystem(
+                  `// foto dikompresi (${ratioPct}%, kualitas ${qualityPct}%): ${result.width}x${result.height} (${formatBytes(origSize)} → ${formatBytes(sendBlob.size)})`,
+                  'info'
+                );
+              } else {
+                logSystem(
+                  `// foto sudah optimal (${result.width}x${result.height}, ${formatBytes(origSize)}), dikirim apa adanya.`,
+                  'info'
+                );
+              }
+            } catch (compErr) {
+              logSystem(
+                `// peringatan: gagal mengompresi foto "${safeName}" (${compErr.message}), mencoba kirim file asli.`,
+                'error'
+              );
+            }
+          }
+
+          if (sendBlob.size > MAX_MEDIA_BYTES) {
+            throw new Error(
+              `ukuran file (${formatBytes(sendBlob.size)}) melebihi batas maksimal ${formatBytes(MAX_MEDIA_BYTES)}.`
+            );
+          }
+
+          if (!state.conn || !state.conn.open || !state.approved) {
+            throw new Error('koneksi terputus sebelum pengiriman dimulai.');
+          }
+
+          const transferId = generateMessageUid();
+          const timestamp = Date.now();
+          const totalChunks = Math.ceil(sendBlob.size / CHUNK_SIZE);
+
+          const buffer = await sendBlob.arrayBuffer();
+          const uint8 = new Uint8Array(buffer);
+
+          state.conn.send({
+            type: 'media-start',
+            transferId,
+            name: safeName,
+            mime: sendMime,
+            size: sendBlob.size,
+            totalChunks,
+            timestamp
+          });
+
+          showTransferProgress(`// mengirim ${safeName}...`, 0);
+
+          for (let i = 0; i < totalChunks; i++) {
+            if (!state.conn || !state.conn.open) {
+              throw new Error('koneksi terputus saat mengirim media.');
+            }
+            const start = i * CHUNK_SIZE;
+            const end = Math.min(start + CHUNK_SIZE, uint8.byteLength);
+            const slice = uint8.slice(start, end);
+
+            state.conn.send({
+              type: 'media-chunk',
+              transferId,
+              index: i,
+              data: slice.buffer
+            });
+
+            showTransferProgress(`// mengirim ${safeName}...`, ((i + 1) / totalChunks) * 100);
+
+            // Beri ruang ke event loop & DataChannel buffer agar UI tetap responsif
+            if (i % 6 === 0) {
+              await new Promise((r) => setTimeout(r, 8));
+            }
+          }
+
+          state.conn.send({
+            type: 'media-end',
+            transferId
+          });
+
+          hideTransferProgress();
+
+          // Simpan Blob hasil kompresi/resize (atau asli) ke IndexedDB lokal pengirim
+          const blob = new Blob([buffer], { type: sendMime });
+          await saveAndRenderMessage({
+            uid: transferId,
+            ownerId: state.myId,
+            sender: 'me',
+            type: 'media',
+            name: safeName,
+            mime: sendMime,
+            size: blob.size,
+            blob,
+            timestamp,
+            peerId: targetPeerId
+          });
+        } catch (err) {
+          hideTransferProgress();
+          logSystem(`// error mengirim media "${safeName}": ${err.message}`, 'error');
+        } finally {
+          state.isSendingMedia = false;
+          el.mediaBtn.disabled = false;
+        }
+      }
+
+      // ==================== EVENT HANDLERS & INIT ====================
+      async function handleSendAction() {
+        const raw = el.messageInput.value;
+        const trimmed = raw.trim();
+        if (!trimmed) return;
+
+        el.messageInput.value = '';
+        autoResizeTextarea();
+
+        if (trimmed.startsWith('/')) {
+          handleCommand(trimmed);
+          return;
+        }
+
+        if (state.conn && !state.approved) {
+          const reply = trimmed.toLowerCase();
+          if (state.connRole === 'incoming') {
+            if (reply === 'yes') {
+              acceptIncomingConnection();
+              return;
+            }
+            if (reply === 'no') {
+              rejectIncomingConnection();
+              return;
+            }
+            logSystem(
+              `// permintaan koneksi dari ${state.conn.peer} belum dijawab. balas "yes" untuk menerima atau "no" untuk menolak.`,
+              'info'
+            );
+            return;
+          }
+          if (state.connRole === 'outgoing') {
+            logSystem(
+              `// menunggu balasan "yes" dari ${state.conn.peer} sebelum dapat mengirim pesan.`,
+              'info'
+            );
+            return;
+          }
+        }
+
+        await sendTextMessage(trimmed);
+      }
+
+      async function copyMyId() {
+        if (!state.myId) return;
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(state.myId);
+          } else {
+            const temp = document.createElement('textarea');
+            temp.value = state.myId;
+            temp.style.position = 'fixed';
+            temp.style.opacity = '0';
+            document.body.appendChild(temp);
+            temp.select();
+            document.execCommand('copy');
+            document.body.removeChild(temp);
+          }
+          el.copyIdBtn.textContent = 'copied!';
+          setTimeout(() => {
+            el.copyIdBtn.textContent = 'copy';
+          }, 1400);
+        } catch (_) {
+          logSystem(`// tidak dapat menyalin otomatis. id anda: ${state.myId}`, 'error');
+        }
+      }
+
+      function bindEvents() {
+        el.copyIdBtn.addEventListener('click', copyMyId);
+        el.connectBtn.addEventListener('click', connectToPeer);
+
+        el.peerIdInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            connectToPeer();
+          }
+        });
+
+        el.sendBtn.addEventListener('click', handleSendAction);
+
+        el.messageInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            handleSendAction();
+          }
+        });
+        el.messageInput.addEventListener('input', autoResizeTextarea);
+
+        el.mediaBtn.addEventListener('click', () => el.mediaFileInput.click());
+        el.mediaFileInput.addEventListener('change', () => {
+          const file = el.mediaFileInput.files && el.mediaFileInput.files[0];
+          el.mediaFileInput.value = '';
+          if (file) sendMediaFile(file);
+        });
+
+        // Drag & drop foto/video ke area chat
+        let dragCounter = 0;
+        const hasFiles = (e) => e.dataTransfer && e.dataTransfer.types && Array.from(e.dataTransfer.types).includes('Files');
+        el.chatArea.addEventListener('dragenter', (e) => {
+          if (!hasFiles(e)) return;
+          e.preventDefault();
+          dragCounter += 1;
+          el.chatArea.classList.add('drag-over');
+        });
+        el.chatArea.addEventListener('dragleave', (e) => {
+          if (!hasFiles(e)) return;
+          e.preventDefault();
+          dragCounter = Math.max(0, dragCounter - 1);
+          if (dragCounter === 0) el.chatArea.classList.remove('drag-over');
+        });
+        el.chatArea.addEventListener('dragover', (e) => {
+          if (!hasFiles(e)) return;
+          e.preventDefault();
+        });
+        el.chatArea.addEventListener('drop', (e) => {
+          if (!hasFiles(e)) return;
+          e.preventDefault();
+          dragCounter = 0;
+          el.chatArea.classList.remove('drag-over');
+          const file = e.dataTransfer.files && e.dataTransfer.files[0];
+          if (file) sendMediaFile(file);
+        });
+
+        // Storage clear confirmation modal
+        el.clearStorageBtn.addEventListener('click', openConfirmClearModal);
+        el.cancelClearBtn.addEventListener('click', closeConfirmClearModal);
+        el.confirmClearBtn.addEventListener('click', executeClearStorage);
+        el.confirmModal.addEventListener('click', (e) => {
+          if (e.target === el.confirmModal) closeConfirmClearModal();
+        });
+
+        // Lightbox preview gambar
+        el.lightboxCloseBtn.addEventListener('click', closeLightbox);
+        el.lightboxModal.addEventListener('click', (e) => {
+          if (e.target === el.lightboxModal) closeLightbox();
+        });
+
+        // Shortcut Escape untuk menutup modal
+        document.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') {
+            if (el.lightboxModal.classList.contains('is-open')) closeLightbox();
+            if (el.confirmModal.classList.contains('is-open')) closeConfirmClearModal();
+          }
+        });
+
+        // Bersihkan Object URL & kunci ID saat tab ditutup
+        window.addEventListener('beforeunload', () => {
+          clearPromptTimer();
+          revokeAllObjectUrls();
+          if (state.conn) {
+            try { state.conn.close(); } catch (_) {}
+          }
+          if (state.peer) {
+            try { state.peer.destroy(); } catch (_) {}
+          }
+          releasePeerIdLock();
+        });
+      }
+
+      async function bootstrap() {
+        bindEvents();
+
+        let initialId = '';
+        try {
+          const resolved = await resolveInitialPeerId();
+          initialId = resolved.id;
+          state.myId = resolved.id;
+          state.isPrimaryId = resolved.isPrimary;
+        } catch (_) {
+          initialId = generateShortId();
+          state.myId = initialId;
+          state.isPrimaryId = false;
+        }
+
+        try {
+          state.db = await openDatabase();
+          await renderBootSummary();
+        } catch (err) {
+          renderBootBanner();
+          logSystem(`// error IndexedDB: ${err.message} (riwayat tidak akan tersimpan permanen)`, 'error');
+        }
+
+        // Tunggu script deferred PeerJS siap sebelum inisialisasi
+        if (document.readyState === 'complete' || typeof Peer !== 'undefined') {
+          initPeer(initialId);
+        } else {
+          window.addEventListener('load', () => initPeer(initialId), { once: true });
+        }
+      }
+
+      bootstrap();
+    })();
+  </script>
+</body>
+</html>
