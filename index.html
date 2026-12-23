@@ -991,6 +991,9 @@
         outgoingReqChannel: null,
         outgoingRequestId: '',
         outgoingRequestPeer: '',
+        waitingApproval: false,
+        pendingTargetPeerId: '',
+        pendingRoomId: '',
         pendingRequests: new Map(),
         handledRequestIds: new Set(),
         recentLeaveNotifs: new Map(),
@@ -1490,7 +1493,7 @@
           el.roomPeerLabel.textContent = `peer: ${state.peerId} (online)`;
           el.roomPeerLabel.classList.add('peer-online');
         } else if (state.peerOnline === false) {
-          el.roomPeerLabel.textContent = `peer: ${state.peerId} (keluar/offline)`;
+          el.roomPeerLabel.textContent = `peer: ${state.peerId} (offline)`;
           el.roomPeerLabel.classList.add('peer-offline');
         } else {
           el.roomPeerLabel.textContent = `peer: ${state.peerId}`;
@@ -1858,7 +1861,9 @@
 
         if (leftId === state.peerId) {
           state.peerOnline = false;
-          updateRoomPeerLabel();
+          state.roomToken += 1;
+          unsubscribeCurrentChannel(false);
+          setStatus('disconnected', 'offline');
         }
 
         if (reason === 'left') {
@@ -1940,6 +1945,9 @@
       async function disconnectRoom(showLog = true, sendLeaveNotice = true) {
         const prevRoom = state.roomId;
         state.roomToken += 1;
+        state.waitingApproval = false;
+        state.pendingTargetPeerId = '';
+        state.pendingRoomId = '';
         await unsubscribeOutgoingRequestChannel();
         await unsubscribeCurrentChannel(sendLeaveNotice);
         state.roomId = '';
@@ -1994,6 +2002,10 @@
           removeRequestCard(cardEl);
 
           if (accepted) {
+            state.waitingApproval = false;
+            state.pendingTargetPeerId = '';
+            state.pendingRoomId = '';
+            await unsubscribeOutgoingRequestChannel();
             el.peerIdInput.value = req.from_id;
             await enterRoom(req.from_id, {
               explicitRoomId: req.room_id || buildRoomId(state.myId, req.from_id),
@@ -2132,10 +2144,18 @@
         if (String(row.id) !== state.outgoingRequestId) return;
 
         if (row.status === 'accepted') {
+          const acceptedRoomId = row.room_id || state.pendingRoomId || buildRoomId(state.myId, peerId);
+          state.waitingApproval = false;
+          state.pendingTargetPeerId = '';
+          state.pendingRoomId = '';
           await unsubscribeOutgoingRequestChannel();
-          logSystem(`// ${peerId} menerima koneksi. siap chat!`, 'accent');
+          el.peerIdInput.value = peerId;
+          await enterRoom(peerId, {
+            explicitRoomId: acceptedRoomId,
+            initialLog: `// ${peerId} menerima koneksi. siap chat!`,
+            initialLogVariant: 'accent'
+          });
         } else if (row.status === 'declined') {
-          await unsubscribeOutgoingRequestChannel();
           await disconnectRoom(false, false);
           logSystem(`// ${peerId} menolak permintaan koneksi.`, 'error');
         }
@@ -2399,11 +2419,13 @@
               }
             } else if (subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT') {
               state.channelSubscribed = false;
-              setStatus('disconnected', 'disconnected');
+              state.peerOnline = false;
+              setStatus('disconnected', 'offline');
               const detail = err && err.message ? ` (${err.message})` : '';
               logSystem(`// error: koneksi realtime room terputus [${subStatus}]${detail}`, 'error');
             } else if (subStatus === 'CLOSED') {
               state.channelSubscribed = false;
+              state.peerOnline = false;
               setStatus('disconnected', 'offline');
               logSystem(`// koneksi realtime ke room ${roomId} terputus.`, 'error');
             }
@@ -2414,8 +2436,19 @@
       }
 
       async function connectToRoom() {
-        if (state.status === 'connected' || state.status === 'connecting') {
-          await disconnectRoom(true);
+        if (state.status === 'connected') {
+          await disconnectRoom(true, true);
+          return;
+        }
+
+        if (state.status === 'connecting') {
+          if (state.waitingApproval) {
+            const target = state.pendingTargetPeerId;
+            await disconnectRoom(false, false);
+            logSystem(target ? `// permintaan koneksi ke ${target} dibatalkan.` : '// permintaan koneksi dibatalkan.');
+            return;
+          }
+          await disconnectRoom(true, true);
           return;
         }
 
@@ -2438,7 +2471,8 @@
         }
 
         const roomId = buildRoomId(state.myId, targetPeerId);
-        await unsubscribeOutgoingRequestChannel();
+        // Tutup room lama (jika ada) tanpa memuat riwayat room baru sebelum diterima peer
+        await disconnectRoom(false, true);
 
         let insertedReq = null;
         try {
@@ -2463,20 +2497,25 @@
           return;
         }
 
-        const entered = await enterRoom(targetPeerId, {
-          explicitRoomId: roomId,
-          initialLog: `// mengirim permintaan koneksi ke ${targetPeerId}... menunggu konfirmasi`,
-          initialLogVariant: 'info'
-        });
+        state.waitingApproval = true;
+        state.pendingTargetPeerId = targetPeerId;
+        state.pendingRoomId = roomId;
+        setStatus('connecting', 'waiting');
+        logSystem(`// mengirim permintaan koneksi ke ${targetPeerId}... menunggu konfirmasi`, 'info');
 
-        if (entered && insertedReq && insertedReq.id !== undefined && state.roomId === roomId) {
+        if (insertedReq && insertedReq.id !== undefined) {
           await subscribeOutgoingRequestStatus(insertedReq.id, targetPeerId);
         }
       }
 
       // ==================== SEND TEXT & MEDIA ====================
       async function sendTextMessage(text) {
-        if (!state.supabase || !state.roomId || state.status === 'offline') {
+        if (state.waitingApproval) {
+          logSystem(`// menunggu konfirmasi dari ${state.pendingTargetPeerId} sebelum dapat mengirim pesan.`, 'info');
+          return;
+        }
+
+        if (!state.supabase || !state.roomId || state.status !== 'connected') {
           logSystem('// error: belum terhubung ke room. masukkan ID teman lalu klik connect.', 'error');
           return;
         }
@@ -2531,7 +2570,12 @@
           return;
         }
 
-        if (!state.supabase || !state.roomId || state.status === 'offline') {
+        if (state.waitingApproval) {
+          logSystem(`// menunggu konfirmasi dari ${state.pendingTargetPeerId} sebelum dapat mengirim media.`, 'info');
+          return;
+        }
+
+        if (!state.supabase || !state.roomId || state.status !== 'connected') {
           logSystem('// error: belum terhubung ke room. tidak dapat mengirim media.', 'error');
           return;
         }
@@ -2880,7 +2924,9 @@
 
         // Pantau status jaringan lokal browser
         window.addEventListener('offline', () => {
-          if (state.roomId && state.status !== 'offline') {
+          if (state.roomId || state.waitingApproval || state.status === 'connected' || state.status === 'connecting') {
+            state.peerOnline = false;
+            state.waitingApproval = false;
             setStatus('disconnected', 'offline');
           }
           logSystem('// koneksi internet Anda terputus.', 'error');
