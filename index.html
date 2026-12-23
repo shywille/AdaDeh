@@ -2847,28 +2847,20 @@
           const offlineRoomId = buildRoomId(state.myId, targetPeerId);
           logSystem(`// error: ${targetPeerId} sedang offline atau tidak membuka website. tidak dapat terhubung.`, 'error');
           try {
-            const { data: missedRow, error: missedErr } = await state.supabase
+            const { error: missedErr } = await state.supabase
               .from(CONNECT_REQUESTS_TABLE)
               .insert({
                 from_id: state.myId,
                 to_id: targetPeerId,
                 room_id: offlineRoomId,
                 status: 'missed'
-              })
-              .select()
-              .single();
+              });
 
             if (missedErr) {
-              logSystem(
-                `// catatan: gagal menyimpan notif offline (${missedErr.message}). pastikan kolom status mengizinkan nilai 'missed'.`,
-                'error'
-              );
-            } else {
-              const savedAt = missedRow && missedRow.created_at ? missedRow.created_at : new Date().toISOString();
-              logSystem(`// notifikasi percobaan koneksi disimpan untuk ${targetPeerId} (${formatDateTime(savedAt)}).`, 'info');
+              console.warn('[connect_requests] gagal menyimpan notif offline:', missedErr.message);
             }
           } catch (err) {
-            logSystem(`// catatan: gagal menyimpan notif offline (${err.message}).`, 'error');
+            console.warn('[connect_requests] gagal menyimpan notif offline:', err.message);
           }
           return;
         }
