@@ -915,6 +915,7 @@
       const STORE_NAME = 'messages';
       const SESSION_ID_KEY = 'adadeh_session_peer_id';
       const PRIMARY_ID_KEY = 'adadeh_primary_peer_id';
+      const TURN_CONFIG_KEY = 'adadeh_turn_config';
       const DEFAULT_MESSAGE_PLACEHOLDER = 'ketik pesan atau /help...';
       const PENDING_REPLY_PLACEHOLDER = 'balas yes untuk terima / no untuk tolak...';
 
@@ -924,19 +925,44 @@
       const IMAGE_COMPRESS_RATIO = 0.22;        // Kompresi 22% (pengurangan kualitas 22%)
       const IMAGE_COMPRESS_QUALITY = 1 - IMAGE_COMPRESS_RATIO; // 0.78
       const OPEN_TIMEOUT_MS = 20000;            // Timeout pembukaan DataChannel WebRTC
-      const ICE_DISCONNECT_GRACE_MS = 4000;     // Toleransi putus sementara di jaringan mobile
+      const ICE_DISCONNECT_GRACE_MS = 12000;    // Toleransi putus sementara di jaringan mobile
       const PEER_RECONNECT_DELAYS = [2000, 4000, 6000, 10000, 15000];
       const MAX_ID_RETRIES = 4;
 
-      const PEER_CONFIG = {
-        debug: 0,
-        config: {
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' }
-          ]
+      const DEFAULT_STUN_SERVERS = [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+        { urls: 'stun:stun.cloudflare.com:3478' },
+        { urls: 'stun:stun.relay.metered.ca:80' }
+      ];
+
+      function loadCustomTurnConfig() {
+        try {
+          const raw = localStorage.getItem(TURN_CONFIG_KEY);
+          if (!raw) return null;
+          const parsed = JSON.parse(raw);
+          if (!parsed || !parsed.urls) return null;
+          return parsed;
+        } catch (_) {
+          return null;
         }
-      };
+      }
+
+      function buildPeerConfig() {
+        const iceServers = DEFAULT_STUN_SERVERS.map((s) => ({ ...s }));
+        const customTurn = loadCustomTurnConfig();
+        if (customTurn) {
+          iceServers.push(customTurn);
+        }
+        return {
+          debug: 0,
+          config: {
+            iceServers,
+            sdpSemantics: 'unified-plan',
+            iceCandidatePoolSize: 2
+          }
+        };
+      }
 
       const state = {
         db: null,
@@ -1746,11 +1772,61 @@
               `//   /help   → menampilkan daftar command yang tersedia\n` +
               `//   /clear  → membersihkan layar chat sementara (IndexedDB tetap aman)\n` +
               `//   /id     → menampilkan ulang ID chat milik Anda\n` +
+              `//   /turn   → cek/atur TURN relay untuk koneksi beda jaringan (Wi-Fi vs 4G/5G)\n` +
+              `//             contoh: /turn turn:global.relay.metered.ca:443?transport=tcp USER PASS\n` +
+              `//             hapus:  /turn clear\n` +
               `// saat ada permintaan koneksi masuk, balas "yes" untuk menerima atau "no" untuk menolak.\n` +
               `// setelah terhubung, riwayat chat dengan peer tersebut akan dimuat otomatis.`,
               'info'
             );
             return true;
+
+          case '/turn': {
+            const sub = (parts[1] || '').trim();
+            if (!sub) {
+              const cur = loadCustomTurnConfig();
+              if (cur) {
+                logSystem(`// TURN aktif: ${Array.isArray(cur.urls) ? cur.urls.join(', ') : cur.urls} (user: ${cur.username || '-'})`, 'info');
+              } else {
+                logSystem(
+                  `// belum ada TURN relay kustom (saat ini hanya memakai STUN publik).\n` +
+                  `// format: /turn turn:host:port username credential\n` +
+                  `// hapus:  /turn clear`,
+                  'info'
+                );
+              }
+              return true;
+            }
+            if (sub.toLowerCase() === 'clear' || sub.toLowerCase() === 'reset') {
+              try { localStorage.removeItem(TURN_CONFIG_KEY); } catch (_) {}
+              logSystem('// TURN kustom dihapus. menyambung ulang PeerJS dengan STUN default...', 'accent');
+              cleanupConnection();
+              setStatus('offline');
+              initPeer(state.myId || undefined);
+              return true;
+            }
+            const urlList = sub.split(',').map((u) => u.trim()).filter(Boolean);
+            const username = parts[2] || '';
+            const credential = parts[3] || '';
+            if (urlList.length === 0 || !urlList.every((u) => /^turns?:[^\s]+$/i.test(u))) {
+              logSystem('// error: URL TURN harus diawali turn: atau turns:. contoh: /turn turn:host:443 user pass', 'error');
+              return true;
+            }
+            const cfg = { urls: urlList.length === 1 ? urlList[0] : urlList };
+            if (username) cfg.username = username;
+            if (credential) cfg.credential = credential;
+            try {
+              localStorage.setItem(TURN_CONFIG_KEY, JSON.stringify(cfg));
+            } catch (err) {
+              logSystem(`// error menyimpan konfigurasi TURN: ${err.message}`, 'error');
+              return true;
+            }
+            logSystem(`// TURN relay disimpan (${urlList.join(', ')}). menyambung ulang PeerJS...`, 'accent');
+            cleanupConnection();
+            setStatus('offline');
+            initPeer(state.myId || undefined);
+            return true;
+          }
 
           case '/clear':
             revokeAllObjectUrls();
@@ -1888,7 +1964,7 @@
         el.myPeerId.textContent = 'connecting...';
         el.copyIdBtn.disabled = true;
 
-        const peer = new Peer(candidateId, PEER_CONFIG);
+        const peer = new Peer(candidateId, buildPeerConfig());
         state.peer = peer;
 
         peer.on('open', (id) => {
@@ -2169,7 +2245,7 @@
         let openHandled = false;
         let watchedPc = null;
 
-        function handleFatalTransportClose(reason) {
+        function handleFatalTransportClose(reason, detail = '') {
           if (state.conn !== conn) return;
           const closedPeer = conn.peer;
           const wasApproved = state.approved;
@@ -2177,12 +2253,24 @@
           resetConnectionState();
           setStatus('disconnected');
           closeConnDeferred(conn, 0);
+          const info = detail ? ` (${detail})` : '';
           if (reason === 'ice-failed') {
             if (wasApproved) {
-              logSystem(`// koneksi dengan ${closedPeer} terputus (jaringan/ICE gagal).`, 'error');
+              logSystem(`// koneksi dengan ${closedPeer} terputus${info}.`, 'error');
             } else {
-              logSystem(`// error: gagal membuka jalur P2P dengan ${closedPeer} (jaringan/NAT memblokir). coba connect lagi.`, 'error');
+              logSystem(
+                `// error: gagal membuka jalur P2P dengan ${closedPeer}${info}. ` +
+                `jika PC & HP beda jaringan (Wi-Fi vs 4G/5G) atau terhalang firewall/NAT, sambungkan ke Wi-Fi yang sama atau atur TURN relay lewat /turn.`,
+                'error'
+              );
             }
+          } else if (reason === 'ice-timeout') {
+            logSystem(
+              wasApproved
+                ? `// koneksi dengan ${closedPeer} terputus sementara terlalu lama${info}.`
+                : `// error: jalur P2P dengan ${closedPeer} terputus saat negosiasi${info}. coba connect lagi.`,
+              'error'
+            );
           } else if (wasApproved) {
             logSystem(`// koneksi dengan ${closedPeer} terputus.`, 'error');
           } else if (prevRole === 'outgoing') {
@@ -2206,8 +2294,12 @@
               clearIceDisconnectTimer();
               return;
             }
-            if (ice === 'failed' || ice === 'closed' || cs === 'failed' || cs === 'closed') {
-              handleFatalTransportClose('ice-failed');
+            if (ice === 'failed' || cs === 'failed') {
+              handleFatalTransportClose('ice-failed', `ice=${ice}, conn=${cs}`);
+              return;
+            }
+            if (ice === 'closed' || cs === 'closed') {
+              handleFatalTransportClose('close', `ice=${ice}, conn=${cs}`);
               return;
             }
             if (ice === 'disconnected' || cs === 'disconnected') {
@@ -2217,9 +2309,12 @@
                   if (state.conn !== conn) return;
                   const curIce = pc.iceConnectionState;
                   const curCs = pc.connectionState;
-                  if (curIce === 'disconnected' || curIce === 'failed' || curIce === 'closed'
-                    || curCs === 'disconnected' || curCs === 'failed' || curCs === 'closed') {
-                    handleFatalTransportClose('ice-failed');
+                  if (curIce === 'failed' || curCs === 'failed') {
+                    handleFatalTransportClose('ice-failed', `ice=${curIce}, conn=${curCs}`);
+                  } else if (curIce === 'closed' || curCs === 'closed') {
+                    handleFatalTransportClose('close', `ice=${curIce}, conn=${curCs}`);
+                  } else if (curIce === 'disconnected' || curCs === 'disconnected') {
+                    handleFatalTransportClose('ice-timeout', `ice=${curIce}, conn=${curCs}`);
                   }
                 }, ICE_DISCONNECT_GRACE_MS);
               }
