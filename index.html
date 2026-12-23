@@ -1040,6 +1040,8 @@
       const MESSAGES_TABLE = 'messages';
       const CONNECT_REQUESTS_TABLE = 'connect_requests';
       const STORAGE_BUCKET = 'chat-media';
+      const ONLINE_PRESENCE_CHANNEL = 'lobby:online';
+      const ONLINE_CHECK_TIMEOUT_MS = 2500;
 
       const DB_NAME = 'AdaDehDB';
       const DB_VERSION = 3;
@@ -1057,6 +1059,11 @@
         supabase: null,
         channel: null,
         channelSubscribed: false,
+        onlineChannel: null,
+        onlineUsers: new Set(),
+        onlinePresenceReady: false,
+        onlineSyncPromise: null,
+        resolveOnlineSync: null,
         inboxChannel: null,
         outgoingReqChannel: null,
         outgoingRequestId: '',
@@ -2202,6 +2209,120 @@
         }
       }
 
+      function syncOnlineUsersFromChannel(channel) {
+        if (!channel || typeof channel.presenceState !== 'function') return;
+        const ps = channel.presenceState() || {};
+        const next = new Set();
+        for (const [key, entries] of Object.entries(ps)) {
+          if (Array.isArray(entries) && entries.length > 0) {
+            next.add(String(key));
+          }
+        }
+        state.onlineUsers = next;
+      }
+
+      function markOnlineSyncDone(ready) {
+        state.onlinePresenceReady = Boolean(ready);
+        if (typeof state.resolveOnlineSync === 'function') {
+          const resolve = state.resolveOnlineSync;
+          state.resolveOnlineSync = null;
+          resolve(state.onlinePresenceReady);
+        }
+      }
+
+      function isPeerOnline(userId) {
+        if (!userId || !state.onlineChannel) return false;
+        if (typeof state.onlineChannel.presenceState === 'function') {
+          const ps = state.onlineChannel.presenceState() || {};
+          const entries = ps[userId];
+          if (Array.isArray(entries) && entries.length > 0) return true;
+        }
+        return state.onlineUsers.has(userId);
+      }
+
+      async function waitForOnlinePresence(timeoutMs = ONLINE_CHECK_TIMEOUT_MS) {
+        if (state.onlinePresenceReady) return true;
+        if (!state.onlineSyncPromise) return false;
+        await Promise.race([
+          state.onlineSyncPromise,
+          new Promise((resolve) => setTimeout(resolve, timeoutMs))
+        ]);
+        return state.onlinePresenceReady;
+      }
+
+      function ensureOnlinePresence() {
+        if (!state.supabase || !state.myId || state.onlineChannel) return;
+
+        state.onlinePresenceReady = false;
+        state.onlineSyncPromise = new Promise((resolve) => {
+          state.resolveOnlineSync = resolve;
+        });
+
+        const onlineChannel = state.supabase
+          .channel(ONLINE_PRESENCE_CHANNEL, {
+            config: {
+              presence: { key: state.myId }
+            }
+          })
+          .on('presence', { event: 'sync' }, () => {
+            if (state.onlineChannel !== onlineChannel) return;
+            syncOnlineUsersFromChannel(onlineChannel);
+            markOnlineSyncDone(true);
+          })
+          .on('presence', { event: 'join' }, (info) => {
+            if (state.onlineChannel !== onlineChannel) return;
+            const key = info && info.key ? String(info.key) : '';
+            if (key) state.onlineUsers.add(key);
+          })
+          .on('presence', { event: 'leave' }, async (info) => {
+            if (state.onlineChannel !== onlineChannel) return;
+            const key = info && info.key ? String(info.key) : '';
+            if (!key) return;
+            if (typeof onlineChannel.presenceState === 'function') {
+              const ps = onlineChannel.presenceState() || {};
+              if (Array.isArray(ps[key]) && ps[key].length > 0) {
+                return;
+              }
+            }
+            state.onlineUsers.delete(key);
+
+            // Jika target permintaan koneksi sedang menunggu lalu menutup website/offline, batalkan otomatis
+            if (state.waitingApproval && state.pendingTargetPeerId === key) {
+              await disconnectRoom(false, false);
+              logSystem(`// ${key} offline atau menutup website. permintaan koneksi dibatalkan.`, 'error');
+            }
+          })
+          .subscribe(async (subStatus, err) => {
+            if (state.onlineChannel !== onlineChannel) return;
+
+            if (subStatus === 'SUBSCRIBED') {
+              if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+                markOnlineSyncDone(false);
+                return;
+              }
+              if (typeof onlineChannel.track === 'function') {
+                try {
+                  await onlineChannel.track({
+                    user_id: state.myId,
+                    online_at: new Date().toISOString()
+                  });
+                } catch (_) {
+                  // abaikan
+                }
+              }
+              syncOnlineUsersFromChannel(onlineChannel);
+              markOnlineSyncDone(true);
+            } else if (subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT' || subStatus === 'CLOSED') {
+              markOnlineSyncDone(false);
+              if (subStatus !== 'CLOSED' && err && err.message) {
+                logSystem(`// peringatan: status online gagal [${subStatus}] (${err.message})`, 'error');
+              }
+            }
+          });
+
+        state.onlineChannel = onlineChannel;
+      }
+
       async function ensureInboxSubscription() {
         if (!state.supabase || !state.myId || state.inboxChannel) return;
 
@@ -2569,6 +2690,7 @@
         }
 
         if (!initSupabase()) return;
+        ensureOnlinePresence();
         ensureInboxSubscription();
 
         const targetPeerId = el.peerIdInput.value.trim();
@@ -2583,6 +2705,26 @@
         }
         if (!isValidUserId(targetPeerId)) {
           logSystem('// error: format ID teman tidak valid (hanya huruf, angka, "-" atau "_", 3-48 karakter).', 'error');
+          return;
+        }
+
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          logSystem(`// error: koneksi internet Anda sedang offline. tidak dapat terhubung ke ${targetPeerId}.`, 'error');
+          return;
+        }
+
+        // Pastikan daftar user online sudah tersinkronisasi sebelum mengirim permintaan
+        if (!state.onlinePresenceReady) {
+          logSystem(`// memeriksa status online ${targetPeerId}...`, 'info');
+          const ready = await waitForOnlinePresence(ONLINE_CHECK_TIMEOUT_MS);
+          if (!ready) {
+            logSystem(`// error: tidak dapat memeriksa status online ${targetPeerId}. periksa koneksi internet lalu coba lagi.`, 'error');
+            return;
+          }
+        }
+
+        if (!isPeerOnline(targetPeerId)) {
+          logSystem(`// error: ${targetPeerId} sedang offline atau tidak membuka website. tidak dapat terhubung.`, 'error');
           return;
         }
 
@@ -3186,20 +3328,41 @@
 
         // Pantau status jaringan lokal browser
         window.addEventListener('offline', () => {
+          state.onlinePresenceReady = false;
+          state.onlineUsers.clear();
+          if (state.onlineChannel && typeof state.onlineChannel.untrack === 'function') {
+            try { state.onlineChannel.untrack(); } catch (_) {}
+          }
           if (state.roomId || state.waitingApproval || state.status === 'connected' || state.status === 'connecting') {
             state.peerOnline = false;
             state.waitingApproval = false;
+            unsubscribeOutgoingRequestChannel();
             setStatus('disconnected', 'offline');
           }
           logSystem('// koneksi internet Anda terputus.', 'error');
         });
 
-        window.addEventListener('online', () => {
+        window.addEventListener('online', async () => {
           logSystem('// koneksi internet kembali aktif.', 'info');
+          if (state.onlineChannel && typeof state.onlineChannel.track === 'function') {
+            try {
+              await state.onlineChannel.track({
+                user_id: state.myId,
+                online_at: new Date().toISOString()
+              });
+              syncOnlineUsersFromChannel(state.onlineChannel);
+              markOnlineSyncDone(true);
+            } catch (_) {}
+          } else {
+            ensureOnlinePresence();
+          }
         });
 
-        // Bersihkan Object URL, beri tahu peer, & hapus semua subscription saat tab ditutup
-        window.addEventListener('beforeunload', () => {
+        // Bersihkan Object URL, beri tahu peer, untrack status online & hapus subscription saat tab ditutup
+        let unloadCleaned = false;
+        const cleanupOnUnload = () => {
+          if (unloadCleaned) return;
+          unloadCleaned = true;
           revokeAllObjectUrls();
           if (state.supabase) {
             if (state.channel) {
@@ -3223,6 +3386,12 @@
               }
               try { state.supabase.removeChannel(state.channel); } catch (_) {}
             }
+            if (state.onlineChannel) {
+              try {
+                if (typeof state.onlineChannel.untrack === 'function') state.onlineChannel.untrack();
+              } catch (_) {}
+              try { state.supabase.removeChannel(state.onlineChannel); } catch (_) {}
+            }
             if (state.inboxChannel) {
               try { state.supabase.removeChannel(state.inboxChannel); } catch (_) {}
             }
@@ -3230,7 +3399,10 @@
               try { state.supabase.removeChannel(state.outgoingReqChannel); } catch (_) {}
             }
           }
-        });
+        };
+
+        window.addEventListener('pagehide', cleanupOnUnload);
+        window.addEventListener('beforeunload', cleanupOnUnload);
       }
 
       async function bootstrap() {
@@ -3250,6 +3422,7 @@
 
         const startRealtime = () => {
           if (initSupabase()) {
+            ensureOnlinePresence();
             ensureInboxSubscription();
           }
         };
