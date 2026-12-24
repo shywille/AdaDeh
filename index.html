@@ -1085,6 +1085,11 @@
 
       const state = {
         supabase: null,
+        authSession: null,
+        authUserId: '',
+        authReady: false,
+        authPromise: null,
+        authListenerAttached: false,
         channel: null,
         channelSubscribed: false,
         onlineChannel: null,
@@ -1222,11 +1227,18 @@
         return roomId;
       }
 
+      function isOwnSender(senderId) {
+        if (!senderId) return false;
+        const sid = String(senderId);
+        if (state.authUserId && sid === state.authUserId) return true;
+        return Boolean(state.myId) && sid === state.myId;
+      }
+
       function getPeerIdFromRecord(rec, myId) {
         if (!rec) return 'unknown';
-        if (rec.sender_id && rec.sender_id !== myId) return String(rec.sender_id);
         if (rec.room_id) return getPeerIdFromRoomId(String(rec.room_id), myId);
         if (rec.peerId) return String(rec.peerId);
+        if (rec.sender_id && !isOwnSender(rec.sender_id)) return String(rec.sender_id);
         return 'unknown';
       }
 
@@ -1903,7 +1915,11 @@
           state.renderedKeys.add(key);
         }
 
-        const isMe = record.sender_id === state.myId;
+        const isMe = isOwnSender(record.sender_id);
+        const peerDisplayId = getPeerIdFromRecord(record, state.myId);
+        const shownPeerLabel = peerDisplayId && peerDisplayId !== 'unknown'
+          ? peerDisplayId
+          : (state.peerId || record.sender_id || 'peer');
         const row = document.createElement('div');
         row.className = `log-entry msg-line ${isMe ? 'sender-me' : 'sender-peer'}`;
         if (key) row.dataset.msgKey = key;
@@ -1914,8 +1930,8 @@
 
         const promptEl = document.createElement('span');
         promptEl.className = 'msg-prompt';
-        promptEl.textContent = isMe ? '[me]$' : `[${record.sender_id || 'peer'}]$`;
-        promptEl.title = isMe ? `anda (${state.myId})` : `peer (${record.sender_id || '-'})`;
+        promptEl.textContent = isMe ? '[me]$' : `[${shownPeerLabel}]$`;
+        promptEl.title = isMe ? `anda (${state.myId})` : `peer (${shownPeerLabel})`;
 
         const bodyEl = document.createElement('div');
         bodyEl.className = 'msg-body';
@@ -2081,7 +2097,7 @@
       }
 
       async function cleanupReceivedRemoteMessage(record) {
-        if (!record || record.sender_id === state.myId) return false;
+        if (!record || isOwnSender(record.sender_id)) return false;
         const serverId = record.server_id !== undefined ? record.server_id : null;
         if (serverId === null || String(serverId) === '') return false;
 
@@ -2108,7 +2124,7 @@
         const msgKey = record.remote_id || getMessageKey(record);
         if (!msgKey || !isSafeUrl(url) || url.startsWith('blob:')) return false;
 
-        const shouldCleanupRemote = Boolean(options.cleanupRemote) && record.sender_id !== state.myId;
+        const shouldCleanupRemote = Boolean(options.cleanupRemote) && !isOwnSender(record.sender_id);
         if (state.cachingKeys.has(msgKey)) return false;
 
         state.cachingKeys.add(msgKey);
@@ -2203,7 +2219,84 @@
           state.supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
           logSystem(`// supabase client siap. id anda: ${state.myId}`, 'accent');
         }
+        if (!state.authListenerAttached && state.supabase.auth && typeof state.supabase.auth.onAuthStateChange === 'function') {
+          state.authListenerAttached = true;
+          state.supabase.auth.onAuthStateChange((_event, nextSession) => {
+            state.authSession = nextSession || null;
+            state.authUserId = nextSession && nextSession.user && nextSession.user.id
+              ? String(nextSession.user.id)
+              : '';
+            state.authReady = Boolean(state.authSession && state.authUserId);
+          });
+        }
         return true;
+      }
+
+      async function ensureAuthSession() {
+        if (!initSupabase()) return false;
+        if (state.authReady && state.authSession && state.authUserId) return true;
+        if (state.authPromise) return state.authPromise;
+
+        const authApi = state.supabase.auth;
+        if (!authApi || typeof authApi.getSession !== 'function' || typeof authApi.signInAnonymously !== 'function') {
+          state.authReady = false;
+          logSystem('// error: Supabase Auth client tidak tersedia.', 'error');
+          return false;
+        }
+
+        state.authPromise = (async () => {
+          try {
+            const { data: sessionData, error: sessionErr } = await authApi.getSession();
+            if (sessionErr) {
+              console.warn('[auth] getSession gagal:', sessionErr.message);
+            }
+
+            let session = sessionData && sessionData.session ? sessionData.session : null;
+            let userId = session && session.user && session.user.id ? String(session.user.id) : '';
+
+            if (!session || !userId) {
+              const { data: anonData, error: anonErr } = await authApi.signInAnonymously();
+              if (anonErr) {
+                state.authSession = null;
+                state.authUserId = '';
+                state.authReady = false;
+                logSystem(
+                  `// error: Supabase Anonymous Auth gagal (${anonErr.message}). pastikan Anonymous Sign-Ins aktif di dashboard Supabase.`,
+                  'error'
+                );
+                return false;
+              }
+              session = anonData && anonData.session ? anonData.session : null;
+              userId = (session && session.user && session.user.id)
+                ? String(session.user.id)
+                : (anonData && anonData.user && anonData.user.id ? String(anonData.user.id) : '');
+            }
+
+            if (!userId) {
+              state.authSession = null;
+              state.authUserId = '';
+              state.authReady = false;
+              logSystem('// error: Supabase Anonymous Auth tidak mengembalikan session.user.id.', 'error');
+              return false;
+            }
+
+            state.authSession = session;
+            state.authUserId = userId;
+            state.authReady = true;
+            logSystem(`// auth anonim siap (uid: ${userId.slice(0, 8)}...)`, 'info');
+            return true;
+          } catch (err) {
+            state.authSession = null;
+            state.authUserId = '';
+            state.authReady = false;
+            logSystem(`// error: Supabase Anonymous Auth gagal (${err.message}).`, 'error');
+            return false;
+          } finally {
+            state.authPromise = null;
+          }
+        })();
+
+        return state.authPromise;
       }
 
       function clearPendingAck(msgId) {
@@ -2486,7 +2579,7 @@
             .sort((a, b) => a.timestamp - b.timestamp || String(a.remote_id).localeCompare(String(b.remote_id)));
 
           for (const rec of sorted) {
-            if (rec.sender_id === state.myId) continue;
+            if (isOwnSender(rec.sender_id)) continue;
             if (state.renderedKeys.has(rec.remote_id)) continue;
             const recTs = parseTimestamp(rec.created_at || rec.timestamp);
             if (clearedCutoff > 0 && recTs <= clearedCutoff) continue;
@@ -2685,12 +2778,15 @@
         if (typeof fetch !== 'function') return;
         try {
           const url = `${SUPABASE_URL}/rest/v1/${CONNECT_REQUESTS_TABLE}?id=eq.${encodeURIComponent(String(reqId))}&status=eq.pending`;
+          const bearerToken = state.authSession && state.authSession.access_token
+            ? state.authSession.access_token
+            : SUPABASE_KEY;
           fetch(url, {
             method: 'PATCH',
             keepalive: true,
             headers: {
               apikey: SUPABASE_KEY,
-              Authorization: `Bearer ${SUPABASE_KEY}`,
+              Authorization: `Bearer ${bearerToken}`,
               'Content-Type': 'application/json',
               Prefer: 'return=minimal'
             },
@@ -3271,7 +3367,7 @@
         if (rawRow.room_id && rawRow.room_id !== expectedRoomId) return;
 
         const record = normalizeRemoteRow(rawRow);
-        const isFromPeer = record.sender_id !== state.myId;
+        const isFromPeer = !isOwnSender(record.sender_id);
         if (isFromPeer) {
           sendMessageAck(record.remote_id, expectedRoomId);
         }
@@ -3408,7 +3504,7 @@
             });
           } else {
             // Jangan impor ulang pesan milik sendiri yang sudah dihapus lokal
-            if (rec.sender_id === state.myId) continue;
+            if (isOwnSender(rec.sender_id)) continue;
             // Jangan impor ulang pesan lama dari sebelum clear storage lokal dijalankan
             const recTs = parseTimestamp(rec.created_at || rec.timestamp);
             if (clearedCutoff > 0 && recTs <= clearedCutoff) continue;
@@ -3434,7 +3530,7 @@
           logSystem(`// memuat ${mergedRecords.length} pesan dengan ${targetPeerId}${summarySuffix}...`, 'info');
 
           for (const rec of mergedRecords) {
-            const isFromPeer = rec.sender_id !== state.myId;
+            const isFromPeer = !isOwnSender(rec.sender_id);
             renderMessage(rec, false, {
               cacheOnView: rec._fromRemote && isFromPeer,
               cleanupRemote: rec._fromRemote && isFromPeer
@@ -3652,8 +3748,6 @@
         }
 
         if (!initSupabase()) return;
-        ensureOnlinePresence();
-        ensureInboxSubscription();
 
         const targetPeerId = el.peerIdInput.value.trim();
         if (!targetPeerId) {
@@ -3675,6 +3769,12 @@
           return;
         }
 
+        const authOk = await ensureAuthSession();
+        if (!authOk || !state.authUserId) return;
+
+        ensureOnlinePresence();
+        ensureInboxSubscription();
+
         // Pastikan daftar user online sudah tersinkronisasi sebelum mengirim permintaan
         if (!state.onlinePresenceReady) {
           logSystem(`// memeriksa status online ${targetPeerId}...`, 'info');
@@ -3695,7 +3795,8 @@
                 from_id: state.myId,
                 to_id: targetPeerId,
                 room_id: offlineRoomId,
-                status: 'missed'
+                status: 'missed',
+                sender_id: state.authUserId
               });
 
             if (missedErr) {
@@ -3719,7 +3820,8 @@
               from_id: state.myId,
               to_id: targetPeerId,
               room_id: roomId,
-              status: 'pending'
+              status: 'pending',
+              sender_id: state.authUserId
             })
             .select()
             .single();
@@ -3766,11 +3868,19 @@
           return;
         }
 
+        if (!state.authUserId) {
+          const authOk = await ensureAuthSession();
+          if (!authOk || !state.authUserId) return;
+          if (!state.roomId || state.status !== 'connected' || state.peerOnline === false || state.peerOnline === 'reconnecting') {
+            return;
+          }
+        }
+
         const roomId = state.roomId;
         const token = state.roomToken;
         const payload = {
           room_id: roomId,
-          sender_id: state.myId,
+          sender_id: state.authUserId,
           type: 'text',
           content: text
         };
@@ -3861,6 +3971,14 @@
           return;
         }
 
+        if (!state.authUserId) {
+          const authOk = await ensureAuthSession();
+          if (!authOk || !state.authUserId) return;
+          if (!state.roomId || state.status !== 'connected' || state.peerOnline === false || state.peerOnline === 'reconnecting') {
+            return;
+          }
+        }
+
         state.isUploadingMedia = true;
         el.mediaBtn.disabled = true;
 
@@ -3924,7 +4042,7 @@
 
           const payload = {
             room_id: roomId,
-            sender_id: state.myId,
+            sender_id: state.authUserId,
             type: 'media',
             content: publicUrl,
             mime: uploadMime
@@ -4363,6 +4481,9 @@
 
         window.addEventListener('online', async () => {
           logSystem('// koneksi internet kembali aktif.', 'info');
+          if (!state.authUserId) {
+            await ensureAuthSession();
+          }
           if (state.onlineChannel && typeof state.onlineChannel.track === 'function') {
             try {
               await state.onlineChannel.track({
@@ -4465,11 +4586,11 @@
           logSystem(`// error IndexedDB: ${err.message} (cache lokal tidak aktif)`, 'error');
         }
 
-        const startRealtime = () => {
-          if (initSupabase()) {
-            ensureOnlinePresence();
-            ensureInboxSubscription();
-          }
+        const startRealtime = async () => {
+          if (!initSupabase()) return;
+          await ensureAuthSession();
+          ensureOnlinePresence();
+          ensureInboxSubscription();
         };
 
         if (document.readyState === 'complete' || (window.supabase && typeof window.supabase.createClient === 'function')) {
