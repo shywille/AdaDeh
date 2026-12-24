@@ -2298,6 +2298,89 @@
         }
       }
 
+      function removeRequestCardById(reqId) {
+        const card = el.chatArea.querySelector(`[data-req-id="${String(reqId)}"]`);
+        if (card) removeRequestCard(card);
+      }
+
+      async function expirePendingRequestInDB(reqId) {
+        if (!state.supabase || reqId === undefined || reqId === null || String(reqId) === '') {
+          return false;
+        }
+        try {
+          const { error } = await state.supabase
+            .from(CONNECT_REQUESTS_TABLE)
+            .update({ status: 'missed' })
+            .eq('id', reqId)
+            .eq('status', 'pending');
+          if (error) {
+            console.warn('[connect_requests] gagal membatalkan request pending:', reqId, error.message);
+            return false;
+          }
+          return true;
+        } catch (err) {
+          console.warn('[connect_requests] gagal membatalkan request pending:', reqId, err.message);
+          return false;
+        }
+      }
+
+      function expirePendingRequestKeepalive(reqId) {
+        if (reqId === undefined || reqId === null || String(reqId) === '') return;
+        if (typeof fetch !== 'function') return;
+        try {
+          const url = `${SUPABASE_URL}/rest/v1/${CONNECT_REQUESTS_TABLE}?id=eq.${encodeURIComponent(String(reqId))}&status=eq.pending`;
+          fetch(url, {
+            method: 'PATCH',
+            keepalive: true,
+            headers: {
+              apikey: SUPABASE_KEY,
+              Authorization: `Bearer ${SUPABASE_KEY}`,
+              'Content-Type': 'application/json',
+              Prefer: 'return=minimal'
+            },
+            body: JSON.stringify({ status: 'missed' })
+          }).catch(() => {});
+        } catch (_) {
+          // abaikan saat halaman ditutup
+        }
+      }
+
+      async function expireIncomingPendingFromPeer(fromId) {
+        if (!fromId) return;
+        const toExpire = [];
+        for (const [reqId, req] of state.pendingRequests.entries()) {
+          if (req && req.from_id === fromId) {
+            toExpire.push({ reqId, req });
+          }
+        }
+        if (toExpire.length === 0) return;
+
+        for (const { reqId, req } of toExpire) {
+          state.pendingRequests.delete(reqId);
+          state.handledRequestIds.add(reqId);
+          removeRequestCardById(reqId);
+          await expirePendingRequestInDB(req.id);
+        }
+        logSystem(`// permintaan koneksi dari ${fromId} dibatalkan (${fromId} offline).`, 'error');
+      }
+
+      function handleIncomingConnectRequestUpdate(row) {
+        if (!row || row.id === undefined || row.id === null) return;
+        const reqId = String(row.id);
+        if (row.status === 'pending') return;
+        if (!state.pendingRequests.has(reqId)) return;
+
+        const prevReq = state.pendingRequests.get(reqId);
+        state.pendingRequests.delete(reqId);
+        state.handledRequestIds.add(reqId);
+        removeRequestCardById(reqId);
+
+        if (row.status === 'missed') {
+          const fromId = row.from_id || (prevReq && prevReq.from_id) || 'peer';
+          logSystem(`// permintaan koneksi dari ${fromId} dibatalkan atau kedaluwarsa.`, 'error');
+        }
+      }
+
       async function respondToConnectRequest(req, accepted, cardEl, yesBtn, noBtn) {
         const reqId = String(req.id);
         if (state.handledRequestIds.has(reqId)) return;
@@ -2305,12 +2388,44 @@
         yesBtn.disabled = true;
         noBtn.disabled = true;
 
+        // Jika menerima [YES], pastikan pengirim masih online & request masih 'pending'
+        if (accepted) {
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+            yesBtn.disabled = false;
+            noBtn.disabled = false;
+            logSystem(`// error: koneksi internet Anda sedang offline. tidak dapat menerima permintaan dari ${req.from_id}.`, 'error');
+            return;
+          }
+
+          if (!state.onlinePresenceReady) {
+            const ready = await waitForOnlinePresence(ONLINE_CHECK_TIMEOUT_MS);
+            if (!ready) {
+              yesBtn.disabled = false;
+              noBtn.disabled = false;
+              logSystem(`// error: tidak dapat memeriksa status online ${req.from_id}. coba lagi.`, 'error');
+              return;
+            }
+          }
+
+          if (!isPeerOnline(req.from_id)) {
+            state.pendingRequests.delete(reqId);
+            state.handledRequestIds.add(reqId);
+            removeRequestCard(cardEl);
+            await expirePendingRequestInDB(req.id);
+            logSystem(`// ${req.from_id} sudah offline atau menutup website. permintaan koneksi dibatalkan.`, 'error');
+            return;
+          }
+        }
+
         const nextStatus = accepted ? 'accepted' : 'declined';
         try {
-          const { error } = await state.supabase
+          const { data: updatedRow, error } = await state.supabase
             .from(CONNECT_REQUESTS_TABLE)
             .update({ status: nextStatus })
-            .eq('id', req.id);
+            .eq('id', req.id)
+            .eq('status', 'pending')
+            .select()
+            .maybeSingle();
 
           if (error) {
             yesBtn.disabled = false;
@@ -2326,11 +2441,22 @@
           state.handledRequestIds.add(reqId);
           removeRequestCard(cardEl);
 
+          if (!updatedRow) {
+            if (accepted) {
+              logSystem(`// permintaan koneksi dari ${req.from_id} sudah dibatalkan atau kedaluwarsa.`, 'error');
+            }
+            return;
+          }
+
           if (accepted) {
+            const prevOutgoingReqId = state.waitingApproval ? state.outgoingRequestId : '';
             state.waitingApproval = false;
             state.pendingTargetPeerId = '';
             state.pendingRoomId = '';
             await unsubscribeOutgoingRequestChannel();
+            if (prevOutgoingReqId) {
+              expirePendingRequestInDB(prevOutgoingReqId);
+            }
             el.peerIdInput.value = req.from_id;
             await enterRoom(req.from_id, {
               explicitRoomId: req.room_id || buildRoomId(state.myId, req.from_id),
@@ -2562,11 +2688,16 @@
             }
             state.onlineUsers.delete(key);
 
-            // Jika target permintaan koneksi sedang menunggu lalu menutup website/offline, batalkan otomatis
+            // Jika target permintaan koneksi sedang menunggu lalu menutup website/offline, batalkan otomatis & tandai di DB
             if (state.waitingApproval && state.pendingTargetPeerId === key) {
+              const reqIdToCancel = state.outgoingRequestId;
               await disconnectRoom(false, false);
+              await expirePendingRequestInDB(reqIdToCancel);
               logSystem(`// ${key} offline atau menutup website. permintaan koneksi dibatalkan.`, 'error');
             }
+
+            // Jika ada permintaan masuk [YES]/[NO] dari pengirim yang baru saja offline/menutup tab, batalkan otomatis
+            await expireIncomingPendingFromPeer(key);
           })
           .subscribe(async (subStatus, err) => {
             if (state.onlineChannel !== onlineChannel) return;
@@ -2602,7 +2733,7 @@
       async function ensureInboxSubscription() {
         if (!state.supabase || !state.myId || state.inboxChannel) return;
 
-        // 1. Dengarkan request baru (INSERT) yang ditujukan ke myId
+        // 1. Dengarkan request baru (INSERT) dan pembatalan/update (UPDATE) yang ditujukan ke myId
         const inboxChannel = state.supabase
           .channel(`inbox:${state.myId}`)
           .on(
@@ -2619,6 +2750,20 @@
               }
             }
           )
+          .on(
+            'postgres_changes',
+            {
+              event: 'UPDATE',
+              schema: 'public',
+              table: CONNECT_REQUESTS_TABLE,
+              filter: `to_id=eq.${state.myId}`
+            },
+            (payload) => {
+              if (payload && payload.new) {
+                handleIncomingConnectRequestUpdate(payload.new);
+              }
+            }
+          )
           .subscribe((subStatus, err) => {
             if (subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT') {
               const detail = err && err.message ? ` (${err.message})` : '';
@@ -2627,6 +2772,9 @@
           });
 
         state.inboxChannel = inboxChannel;
+
+        // Tunggu sinkronisasi presence online agar request pending dari pengirim offline tidak tampil sebagai [YES]/[NO]
+        await waitForOnlinePresence(ONLINE_CHECK_TIMEOUT_MS);
 
         // 2. Cek apakah ada notifikasi missed connect (saat offline) untuk myId
         try {
@@ -2666,6 +2814,12 @@
 
           if (Array.isArray(data)) {
             for (const req of data) {
+              // Jika pengirim sudah offline/menutup website, ubah jadi 'missed' agar tidak bisa diklik [YES]
+              if (state.onlinePresenceReady && !isPeerOnline(req.from_id)) {
+                await expirePendingRequestInDB(req.id);
+                handleIncomingConnectRequest({ ...req, status: 'missed' });
+                continue;
+              }
               handleIncomingConnectRequest(req);
             }
           }
@@ -3037,7 +3191,9 @@
         if (state.status === 'connecting') {
           if (state.waitingApproval) {
             const target = state.pendingTargetPeerId;
+            const reqIdToCancel = state.outgoingRequestId;
             await disconnectRoom(false, false);
+            await expirePendingRequestInDB(reqIdToCancel);
             logSystem(target ? `// permintaan koneksi ke ${target} dibatalkan.` : '// permintaan koneksi dibatalkan.');
             return;
           }
@@ -3131,6 +3287,10 @@
         state.waitingApproval = true;
         state.pendingTargetPeerId = targetPeerId;
         state.pendingRoomId = roomId;
+        if (insertedReq && insertedReq.id !== undefined) {
+          state.outgoingRequestId = String(insertedReq.id);
+          state.outgoingRequestPeer = targetPeerId;
+        }
         setStatus('connecting', 'waiting');
         logSystem(`// mengirim permintaan koneksi ke ${targetPeerId}... menunggu konfirmasi`, 'info');
 
@@ -3724,9 +3884,15 @@
             try { state.onlineChannel.untrack(); } catch (_) {}
           }
           if (state.roomId || state.waitingApproval || state.status === 'connected' || state.status === 'connecting') {
+            const reqIdToCancel = state.waitingApproval ? state.outgoingRequestId : '';
             state.peerOnline = false;
             state.waitingApproval = false;
+            state.pendingTargetPeerId = '';
+            state.pendingRoomId = '';
             unsubscribeOutgoingRequestChannel();
+            if (reqIdToCancel) {
+              expirePendingRequestKeepalive(reqIdToCancel);
+            }
             setStatus('disconnected', 'offline');
           }
           logSystem('// koneksi internet Anda terputus.', 'error');
@@ -3746,14 +3912,29 @@
           } else {
             ensureOnlinePresence();
           }
+          // Bersihkan permintaan masuk pending yang pengirimnya sudah offline saat kita sempat terputus
+          if (state.onlinePresenceReady) {
+            const staleSenders = new Set();
+            for (const req of state.pendingRequests.values()) {
+              if (req && req.from_id && !isPeerOnline(req.from_id)) {
+                staleSenders.add(req.from_id);
+              }
+            }
+            for (const senderId of staleSenders) {
+              expireIncomingPendingFromPeer(senderId);
+            }
+          }
         });
 
-        // Bersihkan Object URL, beri tahu peer, untrack status online & hapus subscription saat tab ditutup
+        // Bersihkan Object URL, beri tahu peer, batalkan request pending, untrack status online & hapus subscription saat tab ditutup
         let unloadCleaned = false;
         const cleanupOnUnload = () => {
           if (unloadCleaned) return;
           unloadCleaned = true;
           revokeAllObjectUrls();
+          if (state.waitingApproval && state.outgoingRequestId) {
+            expirePendingRequestKeepalive(state.outgoingRequestId);
+          }
           if (state.supabase) {
             if (state.channel) {
               if (state.channelSubscribed) {
