@@ -262,6 +262,10 @@
       color: var(--teal);
     }
 
+    .room-bar .peer-reconnecting {
+      color: var(--cyan);
+    }
+
     .room-bar .peer-offline {
       color: var(--red);
     }
@@ -1075,6 +1079,8 @@
       const MAX_VIDEO_BYTES = 15 * 1024 * 1024;  // Batas video maksimal 15 MB
       const MAX_OTHER_MEDIA_BYTES = 15 * 1024 * 1024; // Batas GIF/SVG agar upload aman
       const LEAVE_DEDUPE_MS = 5000;              // Cegah duplikasi notif keluar (broadcast + presence)
+      const RECONNECT_GRACE_MS = 15000;          // Grace period reconnecting (15 detik) sebelum room putus
+      const RECONNECT_RETRY_MS = 2000;           // Interval percobaan reconnect otomatis (2 detik)
 
       const state = {
         supabase: null,
@@ -1097,7 +1103,14 @@
         dismissedMissedIds: new Set(),
         handledRequestIds: new Set(),
         recentLeaveNotifs: new Map(),
-        peerOnline: null, // null | true | false
+        peerOnline: null, // null | true | 'reconnecting' | false
+        isReconnecting: false,
+        waitingPeerReconnect: false,
+        reconnectDeadline: 0,
+        reconnectRetryTimer: null,
+        reconnectTimeoutTimer: null,
+        peerReconnectTimer: null,
+        reconnectInFlight: false,
         db: null,
         myId: '',
         peerId: '',
@@ -1719,7 +1732,7 @@
       }
 
       function updateRoomPeerLabel() {
-        el.roomPeerLabel.classList.remove('peer-online', 'peer-offline');
+        el.roomPeerLabel.classList.remove('peer-online', 'peer-reconnecting', 'peer-offline');
         if (!state.peerId) {
           el.roomPeerLabel.textContent = 'status: -';
           return;
@@ -1727,6 +1740,9 @@
         if (state.peerOnline === true) {
           el.roomPeerLabel.textContent = 'online';
           el.roomPeerLabel.classList.add('peer-online');
+        } else if (state.peerOnline === 'reconnecting') {
+          el.roomPeerLabel.textContent = 'reconnecting...';
+          el.roomPeerLabel.classList.add('peer-reconnecting');
         } else if (state.peerOnline === false) {
           el.roomPeerLabel.textContent = 'offline';
           el.roomPeerLabel.classList.add('peer-offline');
@@ -1736,10 +1752,15 @@
       }
 
       function setStatus(newStatus, customLabel = '') {
-        // Jangan pernah tampilkan connected/disconnect jika room sudah kosong atau peer offline
-        if (newStatus === 'connected' && (!state.roomId || state.peerOnline === false)) {
-          newStatus = 'disconnected';
-          customLabel = 'offline';
+        // Jangan pernah tampilkan connected/disconnect jika room sudah kosong atau peer offline/reconnecting
+        if (newStatus === 'connected' && (!state.roomId || state.peerOnline === false || state.peerOnline === 'reconnecting' || state.isReconnecting || state.waitingPeerReconnect)) {
+          if (state.isReconnecting || state.waitingPeerReconnect) {
+            newStatus = 'connecting';
+            customLabel = 'reconnecting';
+          } else {
+            newStatus = 'disconnected';
+            customLabel = 'offline';
+          }
         }
 
         state.status = newStatus;
@@ -2182,30 +2203,225 @@
         return true;
       }
 
+      function clearReconnectTimers() {
+        if (state.reconnectRetryTimer) {
+          clearTimeout(state.reconnectRetryTimer);
+          state.reconnectRetryTimer = null;
+        }
+        if (state.reconnectTimeoutTimer) {
+          clearTimeout(state.reconnectTimeoutTimer);
+          state.reconnectTimeoutTimer = null;
+        }
+        if (state.peerReconnectTimer) {
+          clearTimeout(state.peerReconnectTimer);
+          state.peerReconnectTimer = null;
+        }
+        state.isReconnecting = false;
+        state.waitingPeerReconnect = false;
+        state.reconnectDeadline = 0;
+        state.reconnectInFlight = false;
+      }
+
+      async function finishReconnectFailure(message) {
+        clearReconnectTimers();
+        state.roomToken += 1;
+        state.channelSubscribed = false;
+        state.peerOnline = false;
+        await unsubscribeCurrentChannel(false);
+        setStatus('disconnected', 'offline');
+        if (message) {
+          logSystem(message, 'error');
+        }
+      }
+
+      function completeReconnectSuccess(peerId, token) {
+        if (!state.roomId || !peerId || peerId !== state.peerId) return;
+        const wasSelfReconnecting = state.isReconnecting;
+        const wasWaitingPeer = state.waitingPeerReconnect;
+        if (!wasSelfReconnecting && !wasWaitingPeer) return;
+
+        clearReconnectTimers();
+        state.recentLeaveNotifs.delete(peerId);
+        state.peerOnline = true;
+        setStatus('connected', 'connected');
+
+        if (wasSelfReconnecting) {
+          logSystem(`// koneksi kembali terhubung dengan ${peerId}!`, 'accent');
+          syncMissedMessagesAfterReconnect(state.roomId, token);
+        } else if (wasWaitingPeer) {
+          logSystem(`// ${peerId} kembali terhubung!`, 'accent');
+        }
+      }
+
+      function scheduleSelfReconnectRetry(delayMs = RECONNECT_RETRY_MS) {
+        if (!state.isReconnecting) return;
+        if (state.reconnectRetryTimer) {
+          clearTimeout(state.reconnectRetryTimer);
+          state.reconnectRetryTimer = null;
+        }
+        state.reconnectRetryTimer = setTimeout(() => {
+          state.reconnectRetryTimer = null;
+          attemptRoomReconnect();
+        }, delayMs);
+      }
+
+      async function beginSelfReconnect(reasonText = 'koneksi terputus') {
+        if (!state.roomId || !state.peerId) return;
+        if (state.isReconnecting) return;
+
+        const targetPeerId = state.peerId;
+        if (state.peerReconnectTimer) {
+          clearTimeout(state.peerReconnectTimer);
+          state.peerReconnectTimer = null;
+        }
+        state.waitingPeerReconnect = false;
+        state.isReconnecting = true;
+        state.reconnectInFlight = false;
+        state.reconnectDeadline = Date.now() + RECONNECT_GRACE_MS;
+        state.peerOnline = 'reconnecting';
+
+        state.roomToken += 1;
+        state.channelSubscribed = false;
+        await unsubscribeCurrentChannel(false);
+
+        setStatus('connecting', 'reconnecting');
+        const graceSec = Math.round(RECONNECT_GRACE_MS / 1000);
+        logSystem(
+          `// koneksi terputus (${reasonText}). mencoba menyambung ulang... (maks ${graceSec} detik)`,
+          'info'
+        );
+
+        state.reconnectTimeoutTimer = setTimeout(() => {
+          if (!state.isReconnecting) return;
+          finishReconnectFailure(`// gagal menyambung ulang ke room ${targetPeerId}. koneksi terputus.`);
+        }, RECONNECT_GRACE_MS);
+
+        scheduleSelfReconnectRetry(RECONNECT_RETRY_MS);
+      }
+
+      function beginPeerReconnectWait(leftId) {
+        if (!leftId || leftId !== state.peerId || !state.roomId) return;
+        if (state.isReconnecting || state.waitingPeerReconnect) return;
+
+        state.waitingPeerReconnect = true;
+        state.peerOnline = 'reconnecting';
+        setStatus('connecting', 'reconnecting');
+
+        const graceSec = Math.round(RECONNECT_GRACE_MS / 1000);
+        logSystem(
+          `// ${leftId} kehilangan koneksi. menunggu menyambung ulang... (maks ${graceSec} detik)`,
+          'info'
+        );
+
+        state.peerReconnectTimer = setTimeout(() => {
+          if (!state.waitingPeerReconnect) return;
+          finishReconnectFailure(`// ${leftId} gagal menyambung ulang. terputus dari room.`);
+        }, RECONNECT_GRACE_MS);
+      }
+
+      function attemptRoomReconnect() {
+        if (!state.isReconnecting || !state.roomId || !state.peerId) return;
+        if (Date.now() >= state.reconnectDeadline) {
+          finishReconnectFailure(`// gagal menyambung ulang ke room ${state.peerId}. koneksi terputus.`);
+          return;
+        }
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          scheduleSelfReconnectRetry(RECONNECT_RETRY_MS);
+          return;
+        }
+        if (state.reconnectInFlight) return;
+
+        state.reconnectInFlight = true;
+        const token = ++state.roomToken;
+        attachRoomChannel(state.roomId, state.peerId, token, { isReconnect: true });
+      }
+
+      async function syncMissedMessagesAfterReconnect(roomId, expectedToken) {
+        if (!state.supabase || !roomId || expectedToken !== state.roomToken || state.roomId !== roomId) return;
+        try {
+          const { data, error } = await state.supabase
+            .from(MESSAGES_TABLE)
+            .select('*')
+            .eq('room_id', roomId)
+            .order('created_at', { ascending: false })
+            .limit(HISTORY_LIMIT);
+          if (error || !Array.isArray(data)) return;
+          if (expectedToken !== state.roomToken || state.roomId !== roomId) return;
+
+          const clearedCutoff = getRoomClearedCutoff(roomId);
+          const sorted = data
+            .map(normalizeRemoteRow)
+            .sort((a, b) => a.timestamp - b.timestamp || String(a.remote_id).localeCompare(String(b.remote_id)));
+
+          for (const rec of sorted) {
+            if (rec.sender_id === state.myId) continue;
+            if (state.renderedKeys.has(rec.remote_id)) continue;
+            const recTs = parseTimestamp(rec.created_at || rec.timestamp);
+            if (clearedCutoff > 0 && recTs <= clearedCutoff) continue;
+            await handleRealtimeInsert(
+              {
+                id: rec.server_id,
+                room_id: rec.room_id,
+                sender_id: rec.sender_id,
+                type: rec.type,
+                content: rec.content,
+                mime: rec.mime,
+                created_at: rec.created_at
+              },
+              roomId,
+              expectedToken
+            );
+          }
+        } catch (_) {
+          // abaikan jika sinkronisasi gagal sementara
+        }
+      }
+
       function notifyPeerLeft(leftId, reason = 'disconnected') {
         if (!leftId || leftId === state.myId) return;
+
+        // Keluar normal (disconnect / pindah room / tutup tab): langsung putus tanpa menunggu grace period
+        if (reason === 'left') {
+          const now = Date.now();
+          const prev = state.recentLeaveNotifs.get(leftId) || 0;
+          if (now - prev < LEAVE_DEDUPE_MS) return;
+          state.recentLeaveNotifs.set(leftId, now);
+
+          if (leftId === state.peerId) {
+            clearReconnectTimers();
+            state.peerOnline = false;
+            state.roomToken += 1;
+            unsubscribeCurrentChannel(false);
+            setStatus('disconnected', 'offline');
+          }
+          logSystem(`// ${leftId} keluar dari room.`, 'error');
+          return;
+        }
+
+        // Putus mendadak (internet hilang sementara / socket 1006): masuk masa tunggu reconnecting
+        if (leftId === state.peerId && state.roomId) {
+          if (state.peerOnline === false) return;
+          if (state.isReconnecting || state.waitingPeerReconnect) return;
+          beginPeerReconnectWait(leftId);
+          return;
+        }
+
         const now = Date.now();
         const prev = state.recentLeaveNotifs.get(leftId) || 0;
         if (now - prev < LEAVE_DEDUPE_MS) return;
         state.recentLeaveNotifs.set(leftId, now);
-
-        if (leftId === state.peerId) {
-          state.peerOnline = false;
-          state.roomToken += 1;
-          unsubscribeCurrentChannel(false);
-          setStatus('disconnected', 'offline');
-        }
-
-        if (reason === 'left') {
-          logSystem(`// ${leftId} keluar dari room.`, 'error');
-        } else {
-          logSystem(`// ${leftId} terputus atau keluar dari room.`, 'error');
-        }
+        logSystem(`// ${leftId} terputus atau keluar dari room.`, 'error');
       }
 
-      function notifyPeerJoined(joinedId, fromSync = false) {
+      function notifyPeerJoined(joinedId, fromSync = false, token = state.roomToken) {
         if (!joinedId || joinedId === state.myId) return;
         state.recentLeaveNotifs.delete(joinedId);
+
+        if (joinedId === state.peerId && (state.isReconnecting || state.waitingPeerReconnect)) {
+          completeReconnectSuccess(joinedId, token);
+          return;
+        }
+
         const wasOnline = state.peerOnline === true;
         if (joinedId === state.peerId) {
           state.peerOnline = true;
@@ -2274,6 +2490,7 @@
 
       async function disconnectRoom(showLog = true, sendLeaveNotice = true) {
         const prevRoom = state.peerId || state.roomId;
+        clearReconnectTimers();
         state.roomToken += 1;
         state.waitingApproval = false;
         state.pendingTargetPeerId = '';
@@ -2958,6 +3175,7 @@
 
       async function enterRoom(targetPeerId, options = {}) {
         const roomId = options.explicitRoomId || buildRoomId(state.myId, targetPeerId);
+        clearReconnectTimers();
         const token = ++state.roomToken;
 
         await unsubscribeCurrentChannel();
@@ -3107,6 +3325,13 @@
         if (token !== state.roomToken) return false;
 
         // 3. Aktifkan subscription Supabase Realtime (messages + presence + broadcast leave)
+        attachRoomChannel(roomId, targetPeerId, token, { isReconnect: false });
+        return true;
+      }
+
+      function attachRoomChannel(roomId, targetPeerId, token, options = {}) {
+        const isReconnect = Boolean(options.isReconnect);
+
         const channel = state.supabase
           .channel(`room:${roomId}`, {
             config: {
@@ -3139,14 +3364,14 @@
             const ps = channel.presenceState() || {};
             const peerEntries = ps[targetPeerId];
             if (Array.isArray(peerEntries) && peerEntries.length > 0) {
-              notifyPeerJoined(targetPeerId, true);
+              notifyPeerJoined(targetPeerId, true, token);
             }
           })
           .on('presence', { event: 'join' }, (info) => {
             if (token !== state.roomToken || state.channel !== channel) return;
             const key = info && info.key ? String(info.key) : '';
             if (!key || key === state.myId) return;
-            notifyPeerJoined(key, false);
+            notifyPeerJoined(key, false, token);
           })
           .on('presence', { event: 'leave' }, (info) => {
             if (token !== state.roomToken || state.channel !== channel) return;
@@ -3164,18 +3389,19 @@
             if (token !== state.roomToken || state.channel !== channel) return;
 
             if (subStatus === 'SUBSCRIBED') {
-              // Cegah auto-reconnect menghidupkan kembali room jika peer sudah offline/terputus
+              // Cegah auto-reconnect menghidupkan kembali room mati jika peer sudah offline permanen
               if (state.peerOnline === false) {
                 state.roomToken += 1;
                 state.channelSubscribed = false;
+                state.reconnectInFlight = false;
                 await unsubscribeCurrentChannel(false);
                 setStatus('disconnected', 'offline');
                 return;
               }
+
               state.channelSubscribed = true;
-              setStatus('connected', 'connected');
-              logSystem(`// realtime aktif di room ${targetPeerId}`, 'accent');
-              el.messageInput.focus();
+              state.reconnectInFlight = false;
+
               if (typeof channel.track === 'function') {
                 try {
                   await channel.track({ user_id: state.myId, joined_at: new Date().toISOString() });
@@ -3183,27 +3409,41 @@
                   // abaikan jika presence tidak tersedia
                 }
               }
-            } else if (subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT') {
-              // Tutup channel room agar auto-reconnect Supabase tidak membuat status connected palsu sepihak
-              state.roomToken += 1;
-              state.channelSubscribed = false;
-              state.peerOnline = false;
-              await unsubscribeCurrentChannel(false);
-              setStatus('disconnected', 'offline');
+
+              if (isReconnect) {
+                // Saat reconnecting, cek apakah peer masih berada di room sebelum menyatakan connected
+                if (typeof channel.presenceState === 'function') {
+                  const ps = channel.presenceState() || {};
+                  const peerEntries = ps[targetPeerId];
+                  if (Array.isArray(peerEntries) && peerEntries.length > 0) {
+                    completeReconnectSuccess(targetPeerId, token);
+                    return;
+                  }
+                }
+                // Jika peer belum terlihat di room, tetap di status reconnecting sampai join/sync atau timeout habis
+                setStatus('connecting', 'reconnecting');
+                return;
+              }
+
+              setStatus('connected', 'connected');
+              logSystem(`// realtime aktif di room ${targetPeerId}`, 'accent');
+              el.messageInput.focus();
+            } else if (subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT' || subStatus === 'CLOSED') {
               const detail = err && err.message ? ` (${err.message})` : '';
-              logSystem(`// error: koneksi realtime room terputus [${subStatus}]${detail}`, 'error');
-            } else if (subStatus === 'CLOSED') {
-              state.roomToken += 1;
-              state.channelSubscribed = false;
-              state.peerOnline = false;
-              await unsubscribeCurrentChannel(false);
-              setStatus('disconnected', 'offline');
-              logSystem(`// koneksi realtime ke room ${targetPeerId} terputus.`, 'error');
+              if (state.isReconnecting) {
+                state.channelSubscribed = false;
+                state.reconnectInFlight = false;
+                state.roomToken += 1;
+                await unsubscribeCurrentChannel(false);
+                scheduleSelfReconnectRetry(RECONNECT_RETRY_MS);
+                return;
+              }
+              await beginSelfReconnect(subStatus === 'CLOSED' ? 'CLOSED' : `${subStatus}${detail}`);
             }
           });
 
         state.channel = channel;
-        return true;
+        return channel;
       }
 
       async function connectToRoom() {
@@ -3330,7 +3570,12 @@
           return;
         }
 
-        if (!state.supabase || !state.roomId || state.status !== 'connected' || state.peerOnline === false) {
+        if (state.isReconnecting || state.waitingPeerReconnect) {
+          logSystem('// sedang menyambung ulang... harap tunggu.', 'info');
+          return;
+        }
+
+        if (!state.supabase || !state.roomId || state.status !== 'connected' || state.peerOnline === false || state.peerOnline === 'reconnecting') {
           logSystem('// error: belum terhubung ke room. masukkan ID teman lalu klik connect.', 'error');
           return;
         }
@@ -3390,7 +3635,12 @@
           return;
         }
 
-        if (!state.supabase || !state.roomId || state.status !== 'connected' || state.peerOnline === false) {
+        if (state.isReconnecting || state.waitingPeerReconnect) {
+          logSystem('// sedang menyambung ulang... harap tunggu.', 'info');
+          return;
+        }
+
+        if (!state.supabase || !state.roomId || state.status !== 'connected' || state.peerOnline === false || state.peerOnline === 'reconnecting') {
           logSystem('// error: belum terhubung ke room. tidak dapat mengirim media.', 'error');
           return;
         }
@@ -3907,19 +4157,18 @@
           if (state.onlineChannel && typeof state.onlineChannel.untrack === 'function') {
             try { state.onlineChannel.untrack(); } catch (_) {}
           }
-          if (state.roomId || state.waitingApproval || state.status === 'connected' || state.status === 'connecting') {
-            const reqIdToCancel = state.waitingApproval ? state.outgoingRequestId : '';
-            state.roomToken += 1;
-            state.peerOnline = false;
+          if (state.waitingApproval) {
+            const reqIdToCancel = state.outgoingRequestId;
             state.waitingApproval = false;
             state.pendingTargetPeerId = '';
             state.pendingRoomId = '';
             unsubscribeOutgoingRequestChannel();
-            unsubscribeCurrentChannel(false);
             if (reqIdToCancel) {
               expirePendingRequestKeepalive(reqIdToCancel);
             }
             setStatus('disconnected', 'offline');
+          } else if (state.roomId && (state.status === 'connected' || state.isReconnecting || state.waitingPeerReconnect)) {
+            beginSelfReconnect('internet terputus');
           }
           logSystem('// koneksi internet Anda terputus.', 'error');
         });
@@ -3937,6 +4186,10 @@
             } catch (_) {}
           } else {
             ensureOnlinePresence();
+          }
+          // Jika sedang mencoba menyambung ulang ke room, langsung coba sekarang juga
+          if (state.isReconnecting) {
+            scheduleSelfReconnectRetry(100);
           }
           // Bersihkan permintaan masuk pending yang pengirimnya sudah offline saat kita sempat terputus
           if (state.onlinePresenceReady) {
@@ -3957,6 +4210,7 @@
         const cleanupOnUnload = () => {
           if (unloadCleaned) return;
           unloadCleaned = true;
+          clearReconnectTimers();
           revokeAllObjectUrls();
           if (state.waitingApproval && state.outgoingRequestId) {
             expirePendingRequestKeepalive(state.outgoingRequestId);
