@@ -1081,6 +1081,9 @@
       const LEAVE_DEDUPE_MS = 5000;              // Cegah duplikasi notif keluar (broadcast + presence)
       const RECONNECT_GRACE_MS = 15000;          // Grace period reconnecting (15 detik) sebelum room putus
       const RECONNECT_RETRY_MS = 2000;           // Interval percobaan reconnect otomatis (2 detik)
+      const HEARTBEAT_INTERVAL_MS = 2000;        // Kirim ping ringan di room tiap 2 detik (tanpa query DB)
+      const HEARTBEAT_CHECK_MS = 1000;           // Periksa keterlambatan ping tiap 1 detik
+      const HEARTBEAT_TIMEOUT_MS = 6000;         // Deteksi putus ~6 detik (jauh lebih cepat dari Presence ~30s)
 
       const state = {
         supabase: null,
@@ -1111,6 +1114,10 @@
         reconnectTimeoutTimer: null,
         peerReconnectTimer: null,
         reconnectInFlight: false,
+        heartbeatSendTimer: null,
+        heartbeatCheckTimer: null,
+        lastPeerHeartbeatAt: 0,
+        lastPeerHidden: false,
         db: null,
         myId: '',
         peerId: '',
@@ -2203,7 +2210,65 @@
         return true;
       }
 
+      function clearRoomHeartbeat() {
+        if (state.heartbeatSendTimer) {
+          clearInterval(state.heartbeatSendTimer);
+          state.heartbeatSendTimer = null;
+        }
+        if (state.heartbeatCheckTimer) {
+          clearInterval(state.heartbeatCheckTimer);
+          state.heartbeatCheckTimer = null;
+        }
+        state.lastPeerHeartbeatAt = 0;
+        state.lastPeerHidden = false;
+      }
+
+      function sendRoomHeartbeatPing() {
+        if (!state.channel || !state.channelSubscribed || !state.roomId || state.isReconnecting) return;
+        if (typeof state.channel.send !== 'function') return;
+        try {
+          state.channel.send({
+            type: 'broadcast',
+            event: 'peer-ping',
+            payload: {
+              from_id: state.myId,
+              room_id: state.roomId,
+              hidden: typeof document !== 'undefined' && document.visibilityState === 'hidden',
+              ts: Date.now()
+            }
+          });
+        } catch (_) {
+          // abaikan
+        }
+      }
+
+      function markPeerHeartbeat(payload) {
+        state.lastPeerHeartbeatAt = Date.now();
+        state.lastPeerHidden = Boolean(payload && payload.hidden);
+      }
+
+      function startRoomHeartbeat() {
+        clearRoomHeartbeat();
+        if (!state.channel || !state.channelSubscribed || !state.roomId) return;
+
+        sendRoomHeartbeatPing();
+
+        state.heartbeatSendTimer = setInterval(() => {
+          sendRoomHeartbeatPing();
+        }, HEARTBEAT_INTERVAL_MS);
+
+        state.heartbeatCheckTimer = setInterval(() => {
+          if (state.status !== 'connected' || !state.channelSubscribed || state.peerOnline !== true) return;
+          if (state.isReconnecting || state.waitingPeerReconnect) return;
+          if (!state.lastPeerHeartbeatAt || state.lastPeerHidden) return;
+          if (Date.now() - state.lastPeerHeartbeatAt >= HEARTBEAT_TIMEOUT_MS) {
+            beginPeerReconnectWait(state.peerId);
+          }
+        }, HEARTBEAT_CHECK_MS);
+      }
+
       function clearReconnectTimers() {
+        clearRoomHeartbeat();
         if (state.reconnectRetryTimer) {
           clearTimeout(state.reconnectRetryTimer);
           state.reconnectRetryTimer = null;
@@ -2263,6 +2328,7 @@
         state.recentLeaveNotifs.delete(peerId);
         state.peerOnline = true;
         setStatus('connected', 'connected');
+        startRoomHeartbeat();
 
         if (wasSelfReconnecting) {
           broadcastPeerEvent(state.channel, 'peer-reconnected', peerId, state.roomId);
@@ -2498,6 +2564,7 @@
         state.channelSubscribed = false;
 
         if (oldChannel && state.supabase) {
+          clearRoomHeartbeat();
           if (sendLeaveNotice && wasSubscribed) {
             try {
               const notifyPromise = Promise.allSettled([
@@ -3440,11 +3507,22 @@
               broadcastPeerEvent(channel, 'peer-alive', fromId, roomId);
             }
           })
+          .on('broadcast', { event: 'peer-ping' }, (msg) => {
+            if (token !== state.roomToken || state.channel !== channel || !state.channelSubscribed) return;
+            const payload = msg && msg.payload ? msg.payload : {};
+            const fromId = payload.from_id ? String(payload.from_id) : '';
+            if (!fromId || fromId === state.myId || fromId !== targetPeerId) return;
+            markPeerHeartbeat(payload);
+            if (state.waitingPeerReconnect) {
+              notifyPeerJoined(fromId, false, token);
+            }
+          })
           .on('broadcast', { event: 'peer-alive' }, (msg) => {
             if (token !== state.roomToken || state.channel !== channel || !state.channelSubscribed) return;
             const payload = msg && msg.payload ? msg.payload : {};
             const fromId = payload.from_id ? String(payload.from_id) : '';
             if (!fromId || fromId === state.myId || fromId !== targetPeerId) return;
+            markPeerHeartbeat(payload);
             notifyPeerJoined(fromId, false, token);
           })
           .on('broadcast', { event: 'peer-reconnected' }, (msg) => {
@@ -3452,6 +3530,7 @@
             const payload = msg && msg.payload ? msg.payload : {};
             const fromId = payload.from_id ? String(payload.from_id) : '';
             if (!fromId || fromId === state.myId || fromId !== targetPeerId) return;
+            markPeerHeartbeat(payload);
             notifyPeerJoined(fromId, false, token);
           })
           .on('presence', { event: 'sync' }, () => {
@@ -3523,6 +3602,7 @@
               }
 
               setStatus('connected', 'connected');
+              startRoomHeartbeat();
               logSystem(`// realtime aktif di room ${targetPeerId}`, 'accent');
               el.messageInput.focus();
             } else if (subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT' || subStatus === 'CLOSED') {
@@ -4244,6 +4324,13 @@
           if (e.key === 'Escape') {
             if (el.lightboxModal.classList.contains('is-open')) closeLightbox();
             if (el.confirmModal.classList.contains('is-open')) closeConfirmClearModal();
+          }
+        });
+
+        // Kirim status visibilitas tab lewat heartbeat agar ganti tab tidak dianggap putus internet
+        document.addEventListener('visibilitychange', () => {
+          if (state.status === 'connected' && state.channelSubscribed && !state.isReconnecting) {
+            sendRoomHeartbeatPing();
           }
         });
 
