@@ -1061,6 +1061,7 @@
       const SUPABASE_KEY = 'sb_publishable_QJOfG77Nsrc36djz99P3aw_wCVgtvaq';
       const MESSAGES_TABLE = 'messages';
       const CONNECT_REQUESTS_TABLE = 'connect_requests';
+      const PROFILES_TABLE = 'profiles';
       const STORAGE_BUCKET = 'chat-media';
       const ONLINE_PRESENCE_CHANNEL = 'lobby:online';
       const ONLINE_CHECK_TIMEOUT_MS = 2500;
@@ -1090,6 +1091,7 @@
         authReady: false,
         authPromise: null,
         authListenerAttached: false,
+        profileSyncedKey: '',
         channel: null,
         channelSubscribed: false,
         onlineChannel: null,
@@ -1103,7 +1105,9 @@
         outgoingRequestPeer: '',
         waitingApproval: false,
         pendingTargetPeerId: '',
+        pendingTargetUid: '',
         pendingRoomId: '',
+        peerUid: '',
         pendingRequests: new Map(),
         missedRequests: new Map(),
         dismissedMissedIds: new Set(),
@@ -2222,19 +2226,77 @@
         if (!state.authListenerAttached && state.supabase.auth && typeof state.supabase.auth.onAuthStateChange === 'function') {
           state.authListenerAttached = true;
           state.supabase.auth.onAuthStateChange((_event, nextSession) => {
-            state.authSession = nextSession || null;
-            state.authUserId = nextSession && nextSession.user && nextSession.user.id
+            const nextUid = nextSession && nextSession.user && nextSession.user.id
               ? String(nextSession.user.id)
               : '';
+            if (nextUid !== state.authUserId) {
+              state.profileSyncedKey = '';
+            }
+            state.authSession = nextSession || null;
+            state.authUserId = nextUid;
             state.authReady = Boolean(state.authSession && state.authUserId);
           });
         }
         return true;
       }
 
+      async function syncOwnProfile() {
+        if (!state.supabase || !state.authUserId || !state.myId) return false;
+        const syncKey = `${state.authUserId}:${state.myId}`;
+        if (state.profileSyncedKey === syncKey) return true;
+
+        try {
+          const { error } = await state.supabase
+            .from(PROFILES_TABLE)
+            .upsert(
+              {
+                user_id: state.authUserId,
+                term_id: state.myId
+              },
+              { onConflict: 'user_id' }
+            );
+          if (error) {
+            console.warn('[profiles] gagal upsert profil:', error.message);
+            logSystem(`// peringatan: gagal menyinkronkan profil (${error.message})`, 'error');
+            return false;
+          }
+          state.profileSyncedKey = syncKey;
+          return true;
+        } catch (err) {
+          console.warn('[profiles] gagal upsert profil:', err.message);
+          logSystem(`// peringatan: gagal menyinkronkan profil (${err.message})`, 'error');
+          return false;
+        }
+      }
+
+      async function lookupProfileUserId(termId) {
+        if (!state.supabase || !termId) return '';
+        try {
+          const { data, error } = await state.supabase
+            .from(PROFILES_TABLE)
+            .select('user_id')
+            .eq('term_id', termId)
+            .limit(1)
+            .maybeSingle();
+          if (error) {
+            console.warn('[profiles] gagal membaca user_id untuk', termId, ':', error.message);
+            return '';
+          }
+          return data && data.user_id ? String(data.user_id) : '';
+        } catch (err) {
+          console.warn('[profiles] gagal membaca user_id untuk', termId, ':', err.message);
+          return '';
+        }
+      }
+
       async function ensureAuthSession() {
         if (!initSupabase()) return false;
-        if (state.authReady && state.authSession && state.authUserId) return true;
+        if (state.authReady && state.authSession && state.authUserId) {
+          if (state.myId && state.profileSyncedKey !== `${state.authUserId}:${state.myId}`) {
+            await syncOwnProfile();
+          }
+          return true;
+        }
         if (state.authPromise) return state.authPromise;
 
         const authApi = state.supabase.auth;
@@ -2260,6 +2322,7 @@
                 state.authSession = null;
                 state.authUserId = '';
                 state.authReady = false;
+                state.profileSyncedKey = '';
                 logSystem(
                   `// error: Supabase Anonymous Auth gagal (${anonErr.message}). pastikan Anonymous Sign-Ins aktif di dashboard Supabase.`,
                   'error'
@@ -2276,6 +2339,7 @@
               state.authSession = null;
               state.authUserId = '';
               state.authReady = false;
+              state.profileSyncedKey = '';
               logSystem('// error: Supabase Anonymous Auth tidak mengembalikan session.user.id.', 'error');
               return false;
             }
@@ -2283,12 +2347,14 @@
             state.authSession = session;
             state.authUserId = userId;
             state.authReady = true;
+            await syncOwnProfile();
             logSystem(`// auth anonim siap (uid: ${userId.slice(0, 8)}...)`, 'info');
             return true;
           } catch (err) {
             state.authSession = null;
             state.authUserId = '';
             state.authReady = false;
+            state.profileSyncedKey = '';
             logSystem(`// error: Supabase Anonymous Auth gagal (${err.message}).`, 'error');
             return false;
           } finally {
@@ -2720,11 +2786,13 @@
         state.roomToken += 1;
         state.waitingApproval = false;
         state.pendingTargetPeerId = '';
+        state.pendingTargetUid = '';
         state.pendingRoomId = '';
         await unsubscribeOutgoingRequestChannel();
         await unsubscribeCurrentChannel(sendLeaveNotice);
         state.roomId = '';
         state.peerId = '';
+        state.peerUid = '';
         state.peerOnline = null;
         state.recentLeaveNotifs.clear();
         state.renderedKeys.clear();
@@ -2904,6 +2972,7 @@
             const prevOutgoingReqId = state.waitingApproval ? state.outgoingRequestId : '';
             state.waitingApproval = false;
             state.pendingTargetPeerId = '';
+            state.pendingTargetUid = '';
             state.pendingRoomId = '';
             await unsubscribeOutgoingRequestChannel();
             if (prevOutgoingReqId) {
@@ -2912,6 +2981,7 @@
             el.peerIdInput.value = req.from_id;
             await enterRoom(req.from_id, {
               explicitRoomId: req.room_id || buildRoomId(state.myId, req.from_id),
+              explicitPeerUid: req.sender_id ? String(req.sender_id) : '',
               initialLog: `// terhubung dengan ${req.from_id}`,
               initialLogVariant: 'accent'
             });
@@ -3304,13 +3374,16 @@
 
         if (row.status === 'accepted') {
           const acceptedRoomId = row.room_id || state.pendingRoomId || buildRoomId(state.myId, peerId);
+          const acceptedPeerUid = row.receiver_id ? String(row.receiver_id) : state.pendingTargetUid;
           state.waitingApproval = false;
           state.pendingTargetPeerId = '';
+          state.pendingTargetUid = '';
           state.pendingRoomId = '';
           await unsubscribeOutgoingRequestChannel();
           el.peerIdInput.value = peerId;
           await enterRoom(peerId, {
             explicitRoomId: acceptedRoomId,
+            explicitPeerUid: acceptedPeerUid,
             initialLog: `// ${peerId} menerima koneksi. siap chat!`,
             initialLogVariant: 'accent'
           });
@@ -3427,11 +3500,18 @@
 
         state.peerId = targetPeerId;
         state.roomId = roomId;
+        state.peerUid = options.explicitPeerUid ? String(options.explicitPeerUid) : '';
         state.peerOnline = null;
         state.recentLeaveNotifs.clear();
         state.renderedKeys.clear();
         clearNotificationsFromPeer(targetPeerId);
         setStatus('connecting', 'connecting');
+
+        if (!state.peerUid) {
+          const resolvedUid = await lookupProfileUserId(targetPeerId);
+          if (token !== state.roomToken) return false;
+          state.peerUid = resolvedUid;
+        }
 
         el.chatArea.innerHTML = '';
         revokeAllObjectUrls();
@@ -3788,6 +3868,11 @@
         if (!isPeerOnline(targetPeerId)) {
           const offlineRoomId = buildRoomId(state.myId, targetPeerId);
           logSystem(`// error: ${targetPeerId} sedang offline atau tidak membuka website. tidak dapat terhubung.`, 'error');
+          const offlineReceiverUid = await lookupProfileUserId(targetPeerId);
+          if (!offlineReceiverUid) {
+            console.warn('[connect_requests] receiver_id tidak ditemukan di profiles untuk:', targetPeerId);
+            return;
+          }
           try {
             const { error: missedErr } = await state.supabase
               .from(CONNECT_REQUESTS_TABLE)
@@ -3796,7 +3881,8 @@
                 to_id: targetPeerId,
                 room_id: offlineRoomId,
                 status: 'missed',
-                sender_id: state.authUserId
+                sender_id: state.authUserId,
+                receiver_id: offlineReceiverUid
               });
 
             if (missedErr) {
@@ -3805,6 +3891,12 @@
           } catch (err) {
             console.warn('[connect_requests] gagal menyimpan notif offline:', err.message);
           }
+          return;
+        }
+
+        const targetUserId = await lookupProfileUserId(targetPeerId);
+        if (!targetUserId) {
+          logSystem(`// error: tidak dapat menemukan profil penerima ${targetPeerId}.`, 'error');
           return;
         }
 
@@ -3821,7 +3913,8 @@
               to_id: targetPeerId,
               room_id: roomId,
               status: 'pending',
-              sender_id: state.authUserId
+              sender_id: state.authUserId,
+              receiver_id: targetUserId
             })
             .select()
             .single();
@@ -3838,6 +3931,7 @@
 
         state.waitingApproval = true;
         state.pendingTargetPeerId = targetPeerId;
+        state.pendingTargetUid = targetUserId;
         state.pendingRoomId = roomId;
         if (insertedReq && insertedReq.id !== undefined) {
           state.outgoingRequestId = String(insertedReq.id);
@@ -3878,9 +3972,21 @@
 
         const roomId = state.roomId;
         const token = state.roomToken;
+        let receiverUid = state.peerUid;
+        if (!receiverUid) {
+          receiverUid = await lookupProfileUserId(state.peerId);
+          if (token !== state.roomToken || state.roomId !== roomId) return;
+          if (receiverUid) state.peerUid = receiverUid;
+        }
+        if (!receiverUid) {
+          logSystem(`// error: receiver_id untuk ${state.peerId} tidak ditemukan di profiles.`, 'error');
+          return;
+        }
+
         const payload = {
           room_id: roomId,
           sender_id: state.authUserId,
+          receiver_id: receiverUid,
           type: 'text',
           content: text
         };
@@ -3979,11 +4085,22 @@
           }
         }
 
+        const roomId = state.roomId;
+        const token = state.roomToken;
+        let receiverUid = state.peerUid;
+        if (!receiverUid) {
+          receiverUid = await lookupProfileUserId(state.peerId);
+          if (token !== state.roomToken || state.roomId !== roomId) return;
+          if (receiverUid) state.peerUid = receiverUid;
+        }
+        if (!receiverUid) {
+          logSystem(`// error: receiver_id untuk ${state.peerId} tidak ditemukan di profiles.`, 'error');
+          return;
+        }
+
         state.isUploadingMedia = true;
         el.mediaBtn.disabled = true;
 
-        const roomId = state.roomId;
-        const token = state.roomToken;
         let uploadBlob = file;
         let uploadMime = file.type;
         let safeName = sanitizeFilename(file.name);
@@ -4043,6 +4160,7 @@
           const payload = {
             room_id: roomId,
             sender_id: state.authUserId,
+            receiver_id: receiverUid,
             type: 'media',
             content: publicUrl,
             mime: uploadMime
@@ -4468,6 +4586,7 @@
             const reqIdToCancel = state.outgoingRequestId;
             state.waitingApproval = false;
             state.pendingTargetPeerId = '';
+            state.pendingTargetUid = '';
             state.pendingRoomId = '';
             unsubscribeOutgoingRequestChannel();
             if (reqIdToCancel) {
@@ -4483,6 +4602,8 @@
           logSystem('// koneksi internet kembali aktif.', 'info');
           if (!state.authUserId) {
             await ensureAuthSession();
+          } else if (state.myId && state.profileSyncedKey !== `${state.authUserId}:${state.myId}`) {
+            await syncOwnProfile();
           }
           if (state.onlineChannel && typeof state.onlineChannel.track === 'function') {
             try {
