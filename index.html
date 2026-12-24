@@ -1465,6 +1465,114 @@
         return extractStoragePathFromPublicUrl(content);
       }
 
+      function arrayBufferToBase64(buffer) {
+        const bytes = new Uint8Array(buffer);
+        const chunkSize = 0x8000;
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+        }
+        return btoa(binary);
+      }
+
+      function base64ToUint8Array(b64) {
+        const binary = atob(String(b64 || ''));
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        return bytes;
+      }
+
+      async function encryptMediaBlob(blob) {
+        if (!window.crypto || !window.crypto.subtle || typeof window.crypto.getRandomValues !== 'function') {
+          throw new Error('Web Crypto API (crypto.subtle) tidak tersedia di browser ini.');
+        }
+        const mimeType = (blob && blob.type) ? String(blob.type) : 'application/octet-stream';
+        const plainBuffer = await blob.arrayBuffer();
+        const key = await window.crypto.subtle.generateKey(
+          { name: 'AES-GCM', length: 256 },
+          true,
+          ['encrypt', 'decrypt']
+        );
+        const iv = window.crypto.getRandomValues(new Uint8Array(12));
+        const cipherBuffer = await window.crypto.subtle.encrypt(
+          { name: 'AES-GCM', iv },
+          key,
+          plainBuffer
+        );
+        const rawKey = await window.crypto.subtle.exportKey('raw', key);
+        return {
+          encryptedBlob: new Blob([cipherBuffer], { type: 'application/octet-stream' }),
+          keyB64: arrayBufferToBase64(rawKey),
+          ivB64: arrayBufferToBase64(iv),
+          mimeType
+        };
+      }
+
+      async function decryptMediaBlob(encryptedBlob, keyB64, ivB64, mimeType) {
+        if (!window.crypto || !window.crypto.subtle) {
+          throw new Error('Web Crypto API (crypto.subtle) tidak tersedia di browser ini.');
+        }
+        const keyBytes = base64ToUint8Array(keyB64);
+        const ivBytes = base64ToUint8Array(ivB64);
+        if (keyBytes.length !== 32 || ivBytes.length !== 12) {
+          throw new Error('Metadata kunci/IV E2EE tidak valid.');
+        }
+        const cipherBuffer = await encryptedBlob.arrayBuffer();
+        const cryptoKey = await window.crypto.subtle.importKey(
+          'raw',
+          keyBytes,
+          { name: 'AES-GCM' },
+          false,
+          ['decrypt']
+        );
+        const plainBuffer = await window.crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: ivBytes },
+          cryptoKey,
+          cipherBuffer
+        );
+        return new Blob([plainBuffer], { type: mimeType || 'application/octet-stream' });
+      }
+
+      function parseMediaPayload(rawContent, fallbackMime = '') {
+        if (typeof rawContent !== 'string' || !rawContent) {
+          return { storagePath: '', e2ee: null, isPrivatePath: false };
+        }
+        const trimmed = rawContent.trim();
+        if (trimmed.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === 'object' && typeof parsed.path === 'string') {
+              const storagePath = resolveStorageObjectPath(parsed.path);
+              const e2eeObj = parsed.e2ee && typeof parsed.e2ee === 'object'
+                && typeof parsed.e2ee.key === 'string' && parsed.e2ee.key
+                && typeof parsed.e2ee.iv === 'string' && parsed.e2ee.iv
+                ? {
+                    key: parsed.e2ee.key,
+                    iv: parsed.e2ee.iv,
+                    mime: typeof parsed.e2ee.mime === 'string' && parsed.e2ee.mime
+                      ? parsed.e2ee.mime
+                      : (fallbackMime || 'application/octet-stream')
+                  }
+                : null;
+              return {
+                storagePath,
+                e2ee: e2eeObj,
+                isPrivatePath: isRelativeStoragePath(parsed.path)
+              };
+            }
+          } catch (_) {
+            // bukan JSON -> perlakukan sebagai path/URL biasa
+          }
+        }
+        return {
+          storagePath: resolveStorageObjectPath(rawContent),
+          e2ee: null,
+          isPrivatePath: isRelativeStoragePath(rawContent)
+        };
+      }
+
       function isSupportedMediaMime(mime) {
         return typeof mime === 'string' && (mime.startsWith('image/') || mime.startsWith('video/'));
       }
@@ -1999,9 +2107,11 @@
           const mediaWrap = document.createElement('div');
           mediaWrap.className = 'media-block';
 
-          const mime = String(record.mime || '').toLowerCase();
+          const rawMime = String(record.mime || '').toLowerCase();
+          const parsedMedia = parseMediaPayload(record.content, rawMime);
+          const mime = String((parsedMedia.e2ee && parsedMedia.e2ee.mime) || rawMime || '').toLowerCase();
           const hasLocalBlob = record.blob instanceof Blob;
-          const isPrivatePath = isRelativeStoragePath(record.content);
+          const isPrivatePath = parsedMedia.isPrivatePath;
           const remoteUrl = isSafeUrl(record.content) ? record.content : '';
           const displaySrc = hasLocalBlob ? trackObjectUrl(record.blob) : remoteUrl;
           const safeName = sanitizeFilename(record.name || deriveFilenameFromUrl(remoteUrl, mime));
@@ -2195,7 +2305,7 @@
 
       async function deleteRemoteMediaObject(mediaRef) {
         if (!state.supabase || !mediaRef) return false;
-        const objectPath = resolveStorageObjectPath(mediaRef);
+        const objectPath = parseMediaPayload(mediaRef).storagePath;
         if (!objectPath) return false;
         try {
           const { error } = await state.supabase.storage
@@ -2238,7 +2348,8 @@
         if (!record || record.type !== 'media') return false;
         const rawContent = record.content;
         const msgKey = record.remote_id || getMessageKey(record);
-        const storagePath = resolveStorageObjectPath(rawContent);
+        const parsedMedia = parseMediaPayload(rawContent, record.mime);
+        const storagePath = parsedMedia.storagePath;
         const isFetchableUrl = isSafeUrl(rawContent) && !rawContent.startsWith('blob:');
         if (!msgKey || (!storagePath && !isFetchableUrl)) return false;
 
@@ -2260,27 +2371,44 @@
             return true;
           }
 
-          let blob = null;
+          let downloadedBlob = null;
           if (storagePath && state.supabase && state.supabase.storage) {
-            const { data: downloadedBlob, error: dlError } = await state.supabase.storage
+            const { data: dlBlob, error: dlError } = await state.supabase.storage
               .from(STORAGE_BUCKET)
               .download(storagePath);
-            if (dlError || !(downloadedBlob instanceof Blob) || downloadedBlob.size <= 0) {
+            if (dlError || !(dlBlob instanceof Blob) || dlBlob.size <= 0) {
               if (dlError) {
                 console.warn('[Supabase Storage] gagal unduh media private:', storagePath, dlError.message);
               }
               return false;
             }
-            blob = downloadedBlob;
+            downloadedBlob = dlBlob;
           } else if (isFetchableUrl) {
             const resp = await fetch(rawContent);
             if (!resp.ok) return false;
-            blob = await resp.blob();
+            downloadedBlob = await resp.blob();
+          }
+
+          if (!(downloadedBlob instanceof Blob) || downloadedBlob.size <= 0) return false;
+
+          let blob = downloadedBlob;
+          if (parsedMedia.e2ee) {
+            try {
+              blob = await decryptMediaBlob(
+                downloadedBlob,
+                parsedMedia.e2ee.key,
+                parsedMedia.e2ee.iv,
+                parsedMedia.e2ee.mime || record.mime || 'application/octet-stream'
+              );
+            } catch (decErr) {
+              console.warn('[E2EE] gagal mendekripsi media:', storagePath, decErr.message);
+              return false;
+            }
           }
 
           if (!(blob instanceof Blob) || blob.size <= 0) return false;
 
-          const mime = record.mime || blob.type || 'application/octet-stream';
+          const mime = (parsedMedia.e2ee && parsedMedia.e2ee.mime) || record.mime || blob.type || 'application/octet-stream';
           const safeName = sanitizeFilename(record.name || deriveFilenameFromUrl(isFetchableUrl ? rawContent : '', mime));
 
           const saved = await dbUpsertMessage({
@@ -2289,7 +2417,7 @@
             room_id: record.room_id,
             sender_id: record.sender_id,
             type: 'media',
-            content: rawContent,
+            content: storagePath || rawContent,
             mime,
             name: safeName,
             size: blob.size,
@@ -3581,6 +3709,11 @@
         const cached = await dbFindByRemoteId(record.remote_id);
         if (expectedToken !== state.roomToken || state.roomId !== expectedRoomId) return;
 
+        // Jika tab ini sedang mengunggah media milik sendiri, tunggu sendMediaFile() merender & menyimpan blob asli
+        if (!isFromPeer && record.type === 'media' && !cached && state.isUploadingMedia) {
+          return;
+        }
+
         const merged = cached
           ? {
               ...record,
@@ -4258,15 +4391,17 @@
             return;
           }
 
-          // 2. Upload file ke bucket private Supabase Storage chat-media dengan path acak berbasis UUID
-          const fileExt = getSafeFileExtension(safeName, uploadMime);
-          const objectPath = `${generateUuid()}/${generateUuid()}${fileExt}`;
+          // 2. Enkripsi E2EE (AES-GCM 256-bit) lalu upload ciphertext .bin ke bucket private chat-media
+          showTransferProgress(`// mengenkripsi ${safeName}...`, 40);
+          const encResult = await encryptMediaBlob(uploadBlob);
+          const originalMime = uploadMime || encResult.mimeType || 'application/octet-stream';
+          const objectPath = `${generateUuid()}/${generateUuid()}.bin`;
           showTransferProgress(`// mengunggah ${safeName}...`, 55);
 
           const { error: uploadError } = await state.supabase.storage
             .from(STORAGE_BUCKET)
-            .upload(objectPath, uploadBlob, {
-              contentType: uploadMime,
+            .upload(objectPath, encResult.encryptedBlob, {
+              contentType: 'application/octet-stream',
               cacheControl: '31536000',
               upsert: false
             });
@@ -4275,16 +4410,25 @@
             throw new Error(`upload Storage gagal: ${uploadError.message}`);
           }
 
-          // 3. Simpan metadata pesan dengan path relatif (tanpa getPublicUrl)
+          // 3. Simpan metadata path relatif + kunci E2EE di payload messages (tanpa kolom DB baru & tanpa getPublicUrl)
           showTransferProgress(`// mengirim metadata ${safeName}...`, 85);
+
+          const messageContent = JSON.stringify({
+            path: objectPath,
+            e2ee: {
+              key: encResult.keyB64,
+              iv: encResult.ivB64,
+              mime: originalMime
+            }
+          });
 
           const payload = {
             room_id: roomId,
             sender_id: state.authUserId,
             receiver_id: receiverUid,
             type: 'media',
-            content: objectPath,
-            mime: uploadMime
+            content: messageContent,
+            mime: originalMime
           };
 
           const { data, error: insertError } = await state.supabase
@@ -4302,8 +4446,9 @@
 
           const localRecord = {
             ...(data ? normalizeRemoteRow(data) : normalizeRemoteRow({ ...payload, created_at: new Date().toISOString() })),
+            content: objectPath,
             name: safeName,
-            mime: uploadMime,
+            mime: originalMime,
             size: uploadBlob.size,
             blob: uploadBlob
           };
