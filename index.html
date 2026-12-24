@@ -1081,9 +1081,7 @@
       const LEAVE_DEDUPE_MS = 5000;              // Cegah duplikasi notif keluar (broadcast + presence)
       const RECONNECT_GRACE_MS = 15000;          // Grace period reconnecting (15 detik) sebelum room putus
       const RECONNECT_RETRY_MS = 2000;           // Interval percobaan reconnect otomatis (2 detik)
-      const HEARTBEAT_INTERVAL_MS = 2000;        // Kirim ping ringan di room tiap 2 detik (tanpa query DB)
-      const HEARTBEAT_CHECK_MS = 1000;           // Periksa keterlambatan ping tiap 1 detik
-      const HEARTBEAT_TIMEOUT_MS = 6000;         // Deteksi putus ~6 detik (jauh lebih cepat dari Presence ~30s)
+      const MSG_ACK_TIMEOUT_MS = 4000;           // Tunggu ACK pesan terkirim 4 detik (tanpa ping idle)
 
       const state = {
         supabase: null,
@@ -1114,10 +1112,8 @@
         reconnectTimeoutTimer: null,
         peerReconnectTimer: null,
         reconnectInFlight: false,
-        heartbeatSendTimer: null,
-        heartbeatCheckTimer: null,
-        lastPeerHeartbeatAt: 0,
-        lastPeerHidden: false,
+        pendingAcks: new Map(),
+        recentAckedIds: new Set(),
         db: null,
         myId: '',
         peerId: '',
@@ -2210,30 +2206,46 @@
         return true;
       }
 
-      function clearRoomHeartbeat() {
-        if (state.heartbeatSendTimer) {
-          clearInterval(state.heartbeatSendTimer);
-          state.heartbeatSendTimer = null;
+      function clearPendingAck(msgId) {
+        if (!msgId) return;
+        const key = String(msgId);
+        const timer = state.pendingAcks.get(key);
+        if (timer) {
+          clearTimeout(timer);
+          state.pendingAcks.delete(key);
         }
-        if (state.heartbeatCheckTimer) {
-          clearInterval(state.heartbeatCheckTimer);
-          state.heartbeatCheckTimer = null;
-        }
-        state.lastPeerHeartbeatAt = 0;
-        state.lastPeerHidden = false;
       }
 
-      function sendRoomHeartbeatPing() {
-        if (!state.channel || !state.channelSubscribed || !state.roomId || state.isReconnecting) return;
+      function clearAllPendingAcks() {
+        for (const timer of state.pendingAcks.values()) {
+          clearTimeout(timer);
+        }
+        state.pendingAcks.clear();
+        state.recentAckedIds.clear();
+      }
+
+      function markAckReceived(msgId) {
+        if (!msgId) return;
+        const key = String(msgId);
+        clearPendingAck(key);
+        state.recentAckedIds.add(key);
+        if (state.recentAckedIds.size > 100) {
+          const oldest = state.recentAckedIds.values().next().value;
+          state.recentAckedIds.delete(oldest);
+        }
+      }
+
+      function sendMessageAck(msgId, roomId) {
+        if (!msgId || !roomId || !state.channel || !state.channelSubscribed || state.isReconnecting) return;
         if (typeof state.channel.send !== 'function') return;
         try {
           state.channel.send({
             type: 'broadcast',
-            event: 'peer-ping',
+            event: 'peer-ack',
             payload: {
+              msg_id: String(msgId),
               from_id: state.myId,
-              room_id: state.roomId,
-              hidden: typeof document !== 'undefined' && document.visibilityState === 'hidden',
+              room_id: roomId,
               ts: Date.now()
             }
           });
@@ -2242,33 +2254,30 @@
         }
       }
 
-      function markPeerHeartbeat(payload) {
-        state.lastPeerHeartbeatAt = Date.now();
-        state.lastPeerHidden = Boolean(payload && payload.hidden);
-      }
+      function startPendingAck(msgId, peerId, roomId, token) {
+        if (!msgId || !peerId || !roomId) return;
+        if (state.status !== 'connected' || state.isReconnecting || state.waitingPeerReconnect) return;
+        const key = String(msgId);
+        if (state.recentAckedIds.has(key)) {
+          state.recentAckedIds.delete(key);
+          return;
+        }
+        clearPendingAck(key);
 
-      function startRoomHeartbeat() {
-        clearRoomHeartbeat();
-        if (!state.channel || !state.channelSubscribed || !state.roomId) return;
+        const timer = setTimeout(() => {
+          state.pendingAcks.delete(key);
+          if (token !== state.roomToken || state.roomId !== roomId || state.peerId !== peerId) return;
+          if (state.status !== 'connected' || state.isReconnecting || state.waitingPeerReconnect) return;
+          if (state.peerOnline === false) return;
+          // Tidak ada ACK dalam batas waktu saat pesan dikirim -> peer kemungkinan sedang kehilangan koneksi
+          beginPeerReconnectWait(peerId);
+        }, MSG_ACK_TIMEOUT_MS);
 
-        sendRoomHeartbeatPing();
-
-        state.heartbeatSendTimer = setInterval(() => {
-          sendRoomHeartbeatPing();
-        }, HEARTBEAT_INTERVAL_MS);
-
-        state.heartbeatCheckTimer = setInterval(() => {
-          if (state.status !== 'connected' || !state.channelSubscribed || state.peerOnline !== true) return;
-          if (state.isReconnecting || state.waitingPeerReconnect) return;
-          if (!state.lastPeerHeartbeatAt || state.lastPeerHidden) return;
-          if (Date.now() - state.lastPeerHeartbeatAt >= HEARTBEAT_TIMEOUT_MS) {
-            beginPeerReconnectWait(state.peerId);
-          }
-        }, HEARTBEAT_CHECK_MS);
+        state.pendingAcks.set(key, timer);
       }
 
       function clearReconnectTimers() {
-        clearRoomHeartbeat();
+        clearAllPendingAcks();
         if (state.reconnectRetryTimer) {
           clearTimeout(state.reconnectRetryTimer);
           state.reconnectRetryTimer = null;
@@ -2328,7 +2337,6 @@
         state.recentLeaveNotifs.delete(peerId);
         state.peerOnline = true;
         setStatus('connected', 'connected');
-        startRoomHeartbeat();
 
         if (wasSelfReconnecting) {
           broadcastPeerEvent(state.channel, 'peer-reconnected', peerId, state.roomId);
@@ -2564,7 +2572,7 @@
         state.channelSubscribed = false;
 
         if (oldChannel && state.supabase) {
-          clearRoomHeartbeat();
+          clearAllPendingAcks();
           if (sendLeaveNotice && wasSubscribed) {
             try {
               const notifyPromise = Promise.allSettled([
@@ -3263,11 +3271,13 @@
         if (rawRow.room_id && rawRow.room_id !== expectedRoomId) return;
 
         const record = normalizeRemoteRow(rawRow);
+        const isFromPeer = record.sender_id !== state.myId;
+        if (isFromPeer) {
+          sendMessageAck(record.remote_id, expectedRoomId);
+        }
         if (state.renderedKeys.has(record.remote_id)) {
           return;
         }
-
-        const isFromPeer = record.sender_id !== state.myId;
 
         // Cek apakah sudah ada versi lokal (mis. salinan blob saat pengirim baru upload)
         const cached = await dbFindByRemoteId(record.remote_id);
@@ -3507,12 +3517,14 @@
               broadcastPeerEvent(channel, 'peer-alive', fromId, roomId);
             }
           })
-          .on('broadcast', { event: 'peer-ping' }, (msg) => {
+          .on('broadcast', { event: 'peer-ack' }, (msg) => {
             if (token !== state.roomToken || state.channel !== channel || !state.channelSubscribed) return;
             const payload = msg && msg.payload ? msg.payload : {};
             const fromId = payload.from_id ? String(payload.from_id) : '';
             if (!fromId || fromId === state.myId || fromId !== targetPeerId) return;
-            markPeerHeartbeat(payload);
+            if (payload.msg_id) {
+              markAckReceived(payload.msg_id);
+            }
             if (state.waitingPeerReconnect) {
               notifyPeerJoined(fromId, false, token);
             }
@@ -3522,7 +3534,6 @@
             const payload = msg && msg.payload ? msg.payload : {};
             const fromId = payload.from_id ? String(payload.from_id) : '';
             if (!fromId || fromId === state.myId || fromId !== targetPeerId) return;
-            markPeerHeartbeat(payload);
             notifyPeerJoined(fromId, false, token);
           })
           .on('broadcast', { event: 'peer-reconnected' }, (msg) => {
@@ -3530,7 +3541,6 @@
             const payload = msg && msg.payload ? msg.payload : {};
             const fromId = payload.from_id ? String(payload.from_id) : '';
             if (!fromId || fromId === state.myId || fromId !== targetPeerId) return;
-            markPeerHeartbeat(payload);
             notifyPeerJoined(fromId, false, token);
           })
           .on('presence', { event: 'sync' }, () => {
@@ -3602,7 +3612,6 @@
               }
 
               setStatus('connected', 'connected');
-              startRoomHeartbeat();
               logSystem(`// realtime aktif di room ${targetPeerId}`, 'accent');
               el.messageInput.focus();
             } else if (subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT' || subStatus === 'CLOSED') {
@@ -3788,6 +3797,7 @@
               });
 
           renderMessage(record, true);
+          startPendingAck(record.remote_id, state.peerId, roomId, token);
           try {
             await dbUpsertMessage(record);
             await refreshStorageUsage();
@@ -3955,6 +3965,7 @@
             } else {
               updateRenderedMediaToCached(localRecord.remote_id, uploadBlob, safeName);
             }
+            startPendingAck(localRecord.remote_id, state.peerId, roomId, token);
           }
         } catch (err) {
           hideTransferProgress();
@@ -4324,13 +4335,6 @@
           if (e.key === 'Escape') {
             if (el.lightboxModal.classList.contains('is-open')) closeLightbox();
             if (el.confirmModal.classList.contains('is-open')) closeConfirmClearModal();
-          }
-        });
-
-        // Kirim status visibilitas tab lewat heartbeat agar ganti tab tidak dianggap putus internet
-        document.addEventListener('visibilitychange', () => {
-          if (state.status === 'connected' && state.channelSubscribed && !state.isReconnecting) {
-            sendRoomHeartbeatPing();
           }
         });
 
