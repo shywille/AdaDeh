@@ -1736,6 +1736,12 @@
       }
 
       function setStatus(newStatus, customLabel = '') {
+        // Jangan pernah tampilkan connected/disconnect jika room sudah kosong atau peer offline
+        if (newStatus === 'connected' && (!state.roomId || state.peerOnline === false)) {
+          newStatus = 'disconnected';
+          customLabel = 'offline';
+        }
+
         state.status = newStatus;
         el.statusBadge.dataset.state = newStatus;
         el.statusText.textContent = customLabel || newStatus;
@@ -2585,7 +2591,7 @@
             state.missedRequests.set(reqId, req);
           }
           // Jangan tampilkan notif missed di dalam room yang sedang aktif
-          if (!state.roomId) {
+          if (!state.roomId || state.status !== 'connected' || state.peerOnline === false) {
             renderMissedRequestCard(req);
           }
           return;
@@ -2593,8 +2599,8 @@
 
         if (req.status !== 'pending') return;
         if (state.handledRequestIds.has(reqId)) return;
-        // Abaikan request pending duplikat dari peer yang sudah terhubung di room aktif
-        if (state.roomId && req.from_id === state.peerId) return;
+        // Abaikan request pending duplikat hanya jika masih benar-benar terhubung aktif dengan peer tersebut
+        if (state.status === 'connected' && state.peerOnline !== false && req.from_id === state.peerId) return;
 
         if (!state.pendingRequests.has(reqId)) {
           state.pendingRequests.set(reqId, req);
@@ -2694,6 +2700,11 @@
               await disconnectRoom(false, false);
               await expirePendingRequestInDB(reqIdToCancel);
               logSystem(`// ${key} offline atau menutup website. permintaan koneksi dibatalkan.`, 'error');
+            }
+
+            // Jika peer di room aktif meninggalkan lobby online, langsung putuskan room agar tidak nyangkut connected
+            if (state.roomId && state.peerId === key && (state.status === 'connected' || state.peerOnline !== false)) {
+              notifyPeerLeft(key, 'disconnected');
             }
 
             // Jika ada permintaan masuk [YES]/[NO] dari pengirim yang baru saja offline/menutup tab, batalkan otomatis
@@ -3153,6 +3164,14 @@
             if (token !== state.roomToken || state.channel !== channel) return;
 
             if (subStatus === 'SUBSCRIBED') {
+              // Cegah auto-reconnect menghidupkan kembali room jika peer sudah offline/terputus
+              if (state.peerOnline === false) {
+                state.roomToken += 1;
+                state.channelSubscribed = false;
+                await unsubscribeCurrentChannel(false);
+                setStatus('disconnected', 'offline');
+                return;
+              }
               state.channelSubscribed = true;
               setStatus('connected', 'connected');
               logSystem(`// realtime aktif di room ${targetPeerId}`, 'accent');
@@ -3165,14 +3184,19 @@
                 }
               }
             } else if (subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT') {
+              // Tutup channel room agar auto-reconnect Supabase tidak membuat status connected palsu sepihak
+              state.roomToken += 1;
               state.channelSubscribed = false;
               state.peerOnline = false;
+              await unsubscribeCurrentChannel(false);
               setStatus('disconnected', 'offline');
               const detail = err && err.message ? ` (${err.message})` : '';
               logSystem(`// error: koneksi realtime room terputus [${subStatus}]${detail}`, 'error');
             } else if (subStatus === 'CLOSED') {
+              state.roomToken += 1;
               state.channelSubscribed = false;
               state.peerOnline = false;
+              await unsubscribeCurrentChannel(false);
               setStatus('disconnected', 'offline');
               logSystem(`// koneksi realtime ke room ${targetPeerId} terputus.`, 'error');
             }
@@ -3306,7 +3330,7 @@
           return;
         }
 
-        if (!state.supabase || !state.roomId || state.status !== 'connected') {
+        if (!state.supabase || !state.roomId || state.status !== 'connected' || state.peerOnline === false) {
           logSystem('// error: belum terhubung ke room. masukkan ID teman lalu klik connect.', 'error');
           return;
         }
@@ -3366,7 +3390,7 @@
           return;
         }
 
-        if (!state.supabase || !state.roomId || state.status !== 'connected') {
+        if (!state.supabase || !state.roomId || state.status !== 'connected' || state.peerOnline === false) {
           logSystem('// error: belum terhubung ke room. tidak dapat mengirim media.', 'error');
           return;
         }
@@ -3885,11 +3909,13 @@
           }
           if (state.roomId || state.waitingApproval || state.status === 'connected' || state.status === 'connecting') {
             const reqIdToCancel = state.waitingApproval ? state.outgoingRequestId : '';
+            state.roomToken += 1;
             state.peerOnline = false;
             state.waitingApproval = false;
             state.pendingTargetPeerId = '';
             state.pendingRoomId = '';
             unsubscribeOutgoingRequestChannel();
+            unsubscribeCurrentChannel(false);
             if (reqIdToCancel) {
               expirePendingRequestKeepalive(reqIdToCancel);
             }
