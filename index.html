@@ -1397,17 +1397,72 @@
         }
       }
 
+      function generateUuid() {
+        if (window.crypto && typeof window.crypto.randomUUID === 'function') {
+          return window.crypto.randomUUID();
+        }
+        const bytes = new Uint8Array(16);
+        if (window.crypto && typeof window.crypto.getRandomValues === 'function') {
+          window.crypto.getRandomValues(bytes);
+        } else {
+          for (let i = 0; i < 16; i++) {
+            bytes[i] = Math.floor(Math.random() * 256);
+          }
+        }
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+        return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+      }
+
+      function getSafeFileExtension(filename, mime) {
+        if (typeof filename === 'string') {
+          const match = /\.([a-zA-Z0-9]{1,10})$/.exec(filename.trim());
+          if (match) return `.${match[1].toLowerCase()}`;
+        }
+        const lowerMime = String(mime || '').toLowerCase();
+        if (lowerMime === 'image/jpeg') return '.jpg';
+        if (lowerMime === 'image/png') return '.png';
+        if (lowerMime === 'image/gif') return '.gif';
+        if (lowerMime === 'image/webp') return '.webp';
+        if (lowerMime === 'image/svg+xml') return '.svg';
+        if (lowerMime === 'video/webm') return '.webm';
+        if (lowerMime === 'video/quicktime') return '.mov';
+        if (lowerMime.startsWith('video/')) return '.mp4';
+        return '';
+      }
+
+      function isRelativeStoragePath(value) {
+        if (typeof value !== 'string' || !value) return false;
+        if (value.startsWith('blob:') || value.startsWith('http://') || value.startsWith('https://')) return false;
+        if (value.startsWith('/') || value.includes('..') || value.includes('\\') || value.includes('?') || value.includes('#')) return false;
+        return /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/.test(value);
+      }
+
       function extractStoragePathFromPublicUrl(url) {
         if (!url || typeof url !== 'string') return '';
         try {
           const parsed = new URL(url);
-          const marker = `/storage/v1/object/public/${STORAGE_BUCKET}/`;
-          const idx = parsed.pathname.indexOf(marker);
-          if (idx === -1) return '';
-          return decodeURIComponent(parsed.pathname.slice(idx + marker.length));
+          const markers = [
+            `/storage/v1/object/public/${STORAGE_BUCKET}/`,
+            `/storage/v1/object/sign/${STORAGE_BUCKET}/`
+          ];
+          for (const marker of markers) {
+            const idx = parsed.pathname.indexOf(marker);
+            if (idx !== -1) {
+              return decodeURIComponent(parsed.pathname.slice(idx + marker.length));
+            }
+          }
+          return '';
         } catch (_) {
           return '';
         }
+      }
+
+      function resolveStorageObjectPath(content) {
+        if (!content || typeof content !== 'string') return '';
+        if (isRelativeStoragePath(content)) return content;
+        return extractStoragePathFromPublicUrl(content);
       }
 
       function isSupportedMediaMime(mime) {
@@ -1946,14 +2001,21 @@
 
           const mime = String(record.mime || '').toLowerCase();
           const hasLocalBlob = record.blob instanceof Blob;
+          const isPrivatePath = isRelativeStoragePath(record.content);
           const remoteUrl = isSafeUrl(record.content) ? record.content : '';
           const displaySrc = hasLocalBlob ? trackObjectUrl(record.blob) : remoteUrl;
           const safeName = sanitizeFilename(record.name || deriveFilenameFromUrl(remoteUrl, mime));
           const displaySize = hasLocalBlob ? record.blob.size : (Number(record.size) || 0);
 
           let mediaEl = null;
+          let placeholderEl = null;
 
-          if (!displaySrc) {
+          if (!displaySrc && isPrivatePath) {
+            placeholderEl = document.createElement('span');
+            placeholderEl.className = 'log-system is-info';
+            placeholderEl.textContent = `// mengunduh ${safeName}...`;
+            mediaWrap.appendChild(placeholderEl);
+          } else if (!displaySrc) {
             const fallback = document.createElement('span');
             fallback.className = 'log-system is-error';
             fallback.textContent = `// URL media tidak valid: ${safeName}`;
@@ -2020,7 +2082,16 @@
           mediaWrap.appendChild(caption);
           bodyEl.appendChild(mediaWrap);
 
-          row._mediaRefs = { mediaEl, meta, saveLink: caption.querySelector('.media-save-link'), safeName };
+          row._mediaRefs = {
+            mediaEl,
+            placeholderEl,
+            mediaWrap,
+            mime,
+            caption,
+            meta,
+            saveLink: caption.querySelector('.media-save-link'),
+            safeName
+          };
         } else {
           const textEl = document.createElement('span');
           textEl.className = 'msg-text';
@@ -2041,21 +2112,62 @@
         const rows = el.chatArea.querySelectorAll('.msg-line');
         for (const row of rows) {
           if (row.dataset.msgKey !== msgKey || !row._mediaRefs) continue;
-          const { mediaEl, meta, saveLink } = row._mediaRefs;
+          const refs = row._mediaRefs;
           const objectUrl = trackObjectUrl(blob);
 
-          // Hanya ganti src img agar tidak memutus playback video yang sedang berjalan
-          if (mediaEl && mediaEl.tagName === 'IMG') {
-            mediaEl.src = objectUrl;
+          // Jika masih placeholder unduhan bucket private, buat elemen img/video lokal sekarang
+          if (!refs.mediaEl && refs.mediaWrap) {
+            let nextMediaEl = null;
+            const mime = String(refs.mime || blob.type || '').toLowerCase();
+            if (mime.startsWith('image/')) {
+              const img = document.createElement('img');
+              img.src = objectUrl;
+              img.alt = safeName;
+              img.className = 'media-frame';
+              img.loading = 'lazy';
+              img.addEventListener('click', () => openLightbox(img.src, safeName));
+              nextMediaEl = img;
+            } else if (mime.startsWith('video/')) {
+              const video = document.createElement('video');
+              video.src = objectUrl;
+              video.controls = true;
+              video.playsInline = true;
+              video.preload = 'metadata';
+              video.className = 'media-frame';
+              nextMediaEl = video;
+            }
+            if (nextMediaEl) {
+              if (refs.placeholderEl && refs.placeholderEl.parentNode === refs.mediaWrap && typeof refs.mediaWrap.removeChild === 'function') {
+                refs.mediaWrap.removeChild(refs.placeholderEl);
+                refs.placeholderEl = null;
+              }
+              if (typeof refs.mediaWrap.insertBefore === 'function' && refs.caption) {
+                refs.mediaWrap.insertBefore(nextMediaEl, refs.caption);
+              } else {
+                refs.mediaWrap.appendChild(nextMediaEl);
+              }
+              refs.mediaEl = nextMediaEl;
+            }
+          } else if (refs.mediaEl && refs.mediaEl.tagName === 'IMG') {
+            // Hanya ganti src img agar tidak memutus playback video yang sedang berjalan
+            refs.mediaEl.src = objectUrl;
           }
-          if (meta) {
-            meta.textContent = `[${safeName} · ${formatBytes(blob.size)} · cached]`;
+
+          if (refs.meta) {
+            refs.meta.textContent = `[${safeName} · ${formatBytes(blob.size)} · cached]`;
           }
-          if (saveLink) {
-            saveLink.href = objectUrl;
-            saveLink.download = safeName;
-            saveLink.removeAttribute('target');
-            saveLink.removeAttribute('rel');
+          if (!refs.saveLink && refs.caption) {
+            const saveLink = document.createElement('a');
+            saveLink.className = 'media-save-link';
+            saveLink.textContent = '[save]';
+            refs.caption.appendChild(saveLink);
+            refs.saveLink = saveLink;
+          }
+          if (refs.saveLink) {
+            refs.saveLink.href = objectUrl;
+            refs.saveLink.download = safeName;
+            refs.saveLink.removeAttribute('target');
+            refs.saveLink.removeAttribute('rel');
           }
           break;
         }
@@ -2081,9 +2193,9 @@
         }
       }
 
-      async function deleteRemoteMediaObject(publicUrl) {
-        if (!state.supabase || !publicUrl) return false;
-        const objectPath = extractStoragePathFromPublicUrl(publicUrl);
+      async function deleteRemoteMediaObject(mediaRef) {
+        if (!state.supabase || !mediaRef) return false;
+        const objectPath = resolveStorageObjectPath(mediaRef);
         if (!objectPath) return false;
         try {
           const { error } = await state.supabase.storage
@@ -2124,9 +2236,11 @@
 
       async function cacheRemoteMedia(record, options = {}) {
         if (!record || record.type !== 'media') return false;
-        const url = record.content;
+        const rawContent = record.content;
         const msgKey = record.remote_id || getMessageKey(record);
-        if (!msgKey || !isSafeUrl(url) || url.startsWith('blob:')) return false;
+        const storagePath = resolveStorageObjectPath(rawContent);
+        const isFetchableUrl = isSafeUrl(rawContent) && !rawContent.startsWith('blob:');
+        if (!msgKey || (!storagePath && !isFetchableUrl)) return false;
 
         const shouldCleanupRemote = Boolean(options.cleanupRemote) && !isOwnSender(record.sender_id);
         if (state.cachingKeys.has(msgKey)) return false;
@@ -2146,13 +2260,28 @@
             return true;
           }
 
-          const resp = await fetch(url);
-          if (!resp.ok) return false;
-          const blob = await resp.blob();
-          if (!blob || blob.size <= 0) return false;
+          let blob = null;
+          if (storagePath && state.supabase && state.supabase.storage) {
+            const { data: downloadedBlob, error: dlError } = await state.supabase.storage
+              .from(STORAGE_BUCKET)
+              .download(storagePath);
+            if (dlError || !(downloadedBlob instanceof Blob) || downloadedBlob.size <= 0) {
+              if (dlError) {
+                console.warn('[Supabase Storage] gagal unduh media private:', storagePath, dlError.message);
+              }
+              return false;
+            }
+            blob = downloadedBlob;
+          } else if (isFetchableUrl) {
+            const resp = await fetch(rawContent);
+            if (!resp.ok) return false;
+            blob = await resp.blob();
+          }
+
+          if (!(blob instanceof Blob) || blob.size <= 0) return false;
 
           const mime = record.mime || blob.type || 'application/octet-stream';
-          const safeName = sanitizeFilename(record.name || deriveFilenameFromUrl(url, mime));
+          const safeName = sanitizeFilename(record.name || deriveFilenameFromUrl(isFetchableUrl ? rawContent : '', mime));
 
           const saved = await dbUpsertMessage({
             remote_id: msgKey,
@@ -2160,7 +2289,7 @@
             room_id: record.room_id,
             sender_id: record.sender_id,
             type: 'media',
-            content: url,
+            content: rawContent,
             mime,
             name: safeName,
             size: blob.size,
@@ -4129,8 +4258,9 @@
             return;
           }
 
-          // 2. Upload file ke Supabase Storage bucket chat-media
-          const objectPath = `${roomId}/${Date.now()}-${generateShortUid()}-${safeName}`;
+          // 2. Upload file ke bucket private Supabase Storage chat-media dengan path acak berbasis UUID
+          const fileExt = getSafeFileExtension(safeName, uploadMime);
+          const objectPath = `${generateUuid()}/${generateUuid()}${fileExt}`;
           showTransferProgress(`// mengunggah ${safeName}...`, 55);
 
           const { error: uploadError } = await state.supabase.storage
@@ -4145,16 +4275,7 @@
             throw new Error(`upload Storage gagal: ${uploadError.message}`);
           }
 
-          const { data: pubData } = state.supabase.storage
-            .from(STORAGE_BUCKET)
-            .getPublicUrl(objectPath);
-
-          const publicUrl = pubData && pubData.publicUrl ? pubData.publicUrl : '';
-          if (!publicUrl) {
-            throw new Error('gagal mendapatkan public URL dari Supabase Storage.');
-          }
-
-          // 3. Simpan metadata pesan ke tabel messages
+          // 3. Simpan metadata pesan dengan path relatif (tanpa getPublicUrl)
           showTransferProgress(`// mengirim metadata ${safeName}...`, 85);
 
           const payload = {
@@ -4162,7 +4283,7 @@
             sender_id: state.authUserId,
             receiver_id: receiverUid,
             type: 'media',
-            content: publicUrl,
+            content: objectPath,
             mime: uploadMime
           };
 
