@@ -2880,7 +2880,6 @@
           if (typeof el.messageInput.removeAttribute === 'function') {
             el.messageInput.removeAttribute('maxlength');
           }
-          el.messageInput.maxLength = -1;
           el.messageInput.placeholder = DEFAULT_INPUT_PLACEHOLDER;
         }
       }
@@ -2896,7 +2895,6 @@
           if (typeof el.messageInput.setAttribute === 'function') {
             el.messageInput.setAttribute('maxlength', String(OFFLINE_MSG_MAX_LEN));
           }
-          el.messageInput.maxLength = OFFLINE_MSG_MAX_LEN;
           el.messageInput.placeholder = OFFLINE_INPUT_PLACEHOLDER;
         }
         logSystem('// user sedang offline. Silahkan kirim titipan pesan (maks 50 karakter).', 'info');
