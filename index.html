@@ -627,6 +627,38 @@
       text-decoration: underline;
     }
 
+    .media-doc-card {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      max-width: min(480px, 100%);
+      padding: 7px 10px;
+      background-color: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-left: 2px solid var(--cyan);
+      border-radius: 0 var(--radius) var(--radius) 0;
+      font-size: 12.5px;
+      color: var(--text);
+    }
+
+    .media-doc-tag {
+      color: var(--cyan);
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+
+    .media-doc-name {
+      min-width: 0;
+      word-break: break-all;
+    }
+
+    .media-doc-size {
+      color: var(--muted);
+      font-size: 11.5px;
+      flex-shrink: 0;
+    }
+
     /* Progress bar for media compress & upload */
     .transfer-bar {
       display: none;
@@ -1093,6 +1125,16 @@
       const CONNECT_REQUESTS_TABLE = 'connect_requests';
       const PROFILES_TABLE = 'profiles';
       const OFFLINE_MESSAGES_TABLE = 'offline_messages';
+      const APP_SETTINGS_TABLE = 'app_settings';
+      const ALLOW_DOCUMENTS_KEY = 'allow_documents';
+      const BASE_MEDIA_ACCEPT = 'image/*,video/*';
+      const DOC_MEDIA_ACCEPT = 'image/*,video/*,.pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+      const DOC_EXT_TO_MIME = {
+        '.pdf': 'application/pdf',
+        '.doc': 'application/msword',
+        '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      };
+      const DOC_MIME_TYPES = new Set(Object.values(DOC_EXT_TO_MIME));
       const STORAGE_BUCKET = 'chat-media';
       const ONLINE_PRESENCE_CHANNEL = 'lobby:online';
       const ONLINE_CHECK_TIMEOUT_MS = 2500;
@@ -1203,6 +1245,7 @@
         offlineDropSentTargets: new Set(),
         offlineDropMessages: new Map(),
         offlineMessagesChecking: false,
+        allowDocuments: false,
         totalBytes: 0,
         textEncoder: new TextEncoder(),
         textDecoder: new TextDecoder()
@@ -1481,6 +1524,9 @@
         if (mime === 'image/gif') return 'image.gif';
         if (mime === 'image/png') return 'image.png';
         if (mime === 'image/webp') return 'image.webp';
+        if (mime === 'application/pdf') return 'document.pdf';
+        if (mime === 'application/msword') return 'document.doc';
+        if (mime === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') return 'document.docx';
         return 'image.jpg';
       }
 
@@ -1635,7 +1681,7 @@
 
       function parseMediaPayload(rawContent, fallbackMime = '') {
         if (typeof rawContent !== 'string' || !rawContent) {
-          return { storagePath: '', e2ee: null, isPrivatePath: false };
+          return { storagePath: '', name: '', e2ee: null, isPrivatePath: false };
         }
         const trimmed = rawContent.trim();
         if (trimmed.startsWith('{')) {
@@ -1656,6 +1702,7 @@
                 : null;
               return {
                 storagePath,
+                name: typeof parsed.name === 'string' && parsed.name.trim() ? sanitizeFilename(parsed.name) : '',
                 e2ee: e2eeObj,
                 isPrivatePath: isRelativeStoragePath(parsed.path)
               };
@@ -1666,6 +1713,7 @@
         }
         return {
           storagePath: resolveStorageObjectPath(rawContent),
+          name: '',
           e2ee: null,
           isPrivatePath: isRelativeStoragePath(rawContent)
         };
@@ -1819,7 +1867,7 @@
                 ...record,
                 content: decryptedText,
                 mime: restoredMime,
-                name: deriveFilenameFromUrl('', restoredMime)
+                name: parsedInner.name || deriveFilenameFromUrl('', restoredMime)
               }
             };
           }
@@ -1836,8 +1884,130 @@
         }
       }
 
-      function isSupportedMediaMime(mime) {
-        return typeof mime === 'string' && (mime.startsWith('image/') || mime.startsWith('video/'));
+      function getFileExtension(name) {
+        const safe = String(name || '').trim().toLowerCase();
+        const dot = safe.lastIndexOf('.');
+        if (dot < 0 || dot === safe.length - 1) return '';
+        return safe.slice(dot);
+      }
+
+      function getDocumentMime(fileOrMime, fileName = '') {
+        if (fileOrMime && typeof fileOrMime === 'object') {
+          const rawMime = String(fileOrMime.type || '').toLowerCase().split(';')[0].trim();
+          if (DOC_MIME_TYPES.has(rawMime)) return rawMime;
+          const ext = getFileExtension(fileOrMime.name || fileName);
+          return DOC_EXT_TO_MIME[ext] || '';
+        }
+        const rawMime = String(fileOrMime || '').toLowerCase().split(';')[0].trim();
+        if (DOC_MIME_TYPES.has(rawMime)) return rawMime;
+        const ext = getFileExtension(fileName);
+        return DOC_EXT_TO_MIME[ext] || '';
+      }
+
+      function isDocumentMime(mime, fileName = '') {
+        return Boolean(getDocumentMime(mime, fileName));
+      }
+
+      function isSupportedMediaMime(mime, fileName = '') {
+        const lower = typeof mime === 'string' ? mime.toLowerCase() : '';
+        if (lower.startsWith('image/') || lower.startsWith('video/')) return true;
+        return Boolean(state.allowDocuments && isDocumentMime(lower, fileName));
+      }
+
+      function isSupportedMediaFile(file) {
+        if (!file) return false;
+        return isSupportedMediaMime(file.type, file.name);
+      }
+
+      function applyDocumentToggleUi() {
+        const enabled = Boolean(state.allowDocuments);
+        if (el.mediaFileInput) {
+          const acceptVal = enabled ? DOC_MEDIA_ACCEPT : BASE_MEDIA_ACCEPT;
+          el.mediaFileInput.accept = acceptVal;
+          if (typeof el.mediaFileInput.setAttribute === 'function') {
+            el.mediaFileInput.setAttribute('accept', acceptVal);
+          }
+          if (typeof el.mediaFileInput.setAttribute === 'function') {
+            el.mediaFileInput.setAttribute(
+              'aria-label',
+              enabled ? 'Pilih foto, video, atau dokumen (PDF/DOC/DOCX)' : 'Pilih foto atau video'
+            );
+          }
+        }
+        if (el.mediaBtn) {
+          el.mediaBtn.title = enabled
+            ? 'Kirim foto, video, atau dokumen PDF/DOC/DOCX (maks 15 MB)'
+            : 'Kirim foto atau video (maks 15 MB)';
+        }
+      }
+
+      async function fetchAllowDocumentsSetting() {
+        state.allowDocuments = false;
+        applyDocumentToggleUi();
+        if (!state.supabase) return false;
+        try {
+          const { data, error } = await state.supabase
+            .from(APP_SETTINGS_TABLE)
+            .select('enabled')
+            .eq('key', ALLOW_DOCUMENTS_KEY)
+            .limit(1)
+            .maybeSingle();
+          if (error) {
+            console.warn('[app_settings] gagal membaca allow_documents:', error.message);
+            state.allowDocuments = false;
+            applyDocumentToggleUi();
+            return false;
+          }
+          state.allowDocuments = Boolean(data && data.enabled === true);
+          applyDocumentToggleUi();
+          return state.allowDocuments;
+        } catch (err) {
+          console.warn('[app_settings] gagal membaca allow_documents:', err.message);
+          state.allowDocuments = false;
+          applyDocumentToggleUi();
+          return false;
+        }
+      }
+
+      function buildDocumentCard(safeName, displaySize, displaySrc, hasLocalBlob) {
+        const cardEl = document.createElement('div');
+        cardEl.className = 'media-doc-card';
+
+        const tagEl = document.createElement('span');
+        tagEl.className = 'media-doc-tag';
+        tagEl.textContent = '[file]';
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'media-doc-name';
+        nameEl.textContent = safeName;
+
+        const sizeEl = document.createElement('span');
+        sizeEl.className = 'media-doc-size';
+        const parts = [];
+        if (displaySize > 0) parts.push(formatBytes(displaySize));
+        if (hasLocalBlob) parts.push('cached');
+        sizeEl.textContent = parts.join(' · ');
+
+        cardEl.appendChild(tagEl);
+        cardEl.appendChild(nameEl);
+        cardEl.appendChild(sizeEl);
+
+        let saveLink = null;
+        if (displaySrc) {
+          saveLink = document.createElement('a');
+          saveLink.href = displaySrc;
+          saveLink.className = 'media-save-link media-doc-download';
+          saveLink.textContent = '[download]';
+          if (hasLocalBlob) {
+            saveLink.download = safeName;
+          } else {
+            saveLink.target = '_blank';
+            saveLink.rel = 'noopener noreferrer';
+          }
+          cardEl.appendChild(saveLink);
+        }
+
+        return { cardEl, sizeEl, saveLink };
       }
 
       function isCompressibleImage(file) {
@@ -2420,11 +2590,14 @@
           const isPrivatePath = parsedMedia.isPrivatePath;
           const remoteUrl = isSafeUrl(record.content) ? record.content : '';
           const displaySrc = hasLocalBlob ? trackObjectUrl(record.blob) : remoteUrl;
-          const safeName = sanitizeFilename(record.name || deriveFilenameFromUrl(remoteUrl, mime));
+          const safeName = sanitizeFilename(record.name || parsedMedia.name || deriveFilenameFromUrl(remoteUrl, mime));
           const displaySize = hasLocalBlob ? record.blob.size : (Number(record.size) || 0);
+          const isDoc = isDocumentMime(mime, safeName);
 
           let mediaEl = null;
           let placeholderEl = null;
+          let docSizeEl = null;
+          let docSaveLink = null;
 
           if (!displaySrc && isPrivatePath) {
             placeholderEl = document.createElement('span');
@@ -2465,6 +2638,12 @@
             }
             mediaEl = video;
             mediaWrap.appendChild(video);
+          } else if (isDoc) {
+            const docCard = buildDocumentCard(safeName, displaySize, displaySrc, hasLocalBlob);
+            mediaEl = docCard.cardEl;
+            docSizeEl = docCard.sizeEl;
+            docSaveLink = docCard.saveLink;
+            mediaWrap.appendChild(docCard.cardEl);
           } else {
             const fallback = document.createElement('span');
             fallback.className = 'log-system is-error';
@@ -2472,30 +2651,35 @@
             mediaWrap.appendChild(fallback);
           }
 
-          const caption = document.createElement('div');
-          caption.className = 'media-caption';
+          let caption = null;
+          let meta = null;
+          let saveLink = docSaveLink;
+          if (!isDoc) {
+            caption = document.createElement('div');
+            caption.className = 'media-caption';
 
-          const meta = document.createElement('span');
-          const sizeLabel = displaySize > 0 ? ` · ${formatBytes(displaySize)}` : '';
-          const cacheLabel = hasLocalBlob ? ' · cached' : '';
-          meta.textContent = `[${safeName}${sizeLabel}${cacheLabel}]`;
-          caption.appendChild(meta);
+            meta = document.createElement('span');
+            const sizeLabel = displaySize > 0 ? ` · ${formatBytes(displaySize)}` : '';
+            const cacheLabel = hasLocalBlob ? ' · cached' : '';
+            meta.textContent = `[${safeName}${sizeLabel}${cacheLabel}]`;
+            caption.appendChild(meta);
 
-          if (displaySrc) {
-            const saveLink = document.createElement('a');
-            saveLink.href = displaySrc;
-            saveLink.className = 'media-save-link';
-            saveLink.textContent = '[save]';
-            if (hasLocalBlob) {
-              saveLink.download = safeName;
-            } else {
-              saveLink.target = '_blank';
-              saveLink.rel = 'noopener noreferrer';
+            if (displaySrc) {
+              saveLink = document.createElement('a');
+              saveLink.href = displaySrc;
+              saveLink.className = 'media-save-link';
+              saveLink.textContent = '[save]';
+              if (hasLocalBlob) {
+                saveLink.download = safeName;
+              } else {
+                saveLink.target = '_blank';
+                saveLink.rel = 'noopener noreferrer';
+              }
+              caption.appendChild(saveLink);
             }
-            caption.appendChild(saveLink);
-          }
 
-          mediaWrap.appendChild(caption);
+            mediaWrap.appendChild(caption);
+          }
           bodyEl.appendChild(mediaWrap);
 
           row._mediaRefs = {
@@ -2505,8 +2689,10 @@
             mime,
             caption,
             meta,
-            saveLink: caption.querySelector('.media-save-link'),
-            safeName
+            docSizeEl,
+            saveLink: saveLink || (caption ? caption.querySelector('.media-save-link') : null),
+            safeName,
+            isDoc
           };
         } else {
           const textEl = document.createElement('span');
@@ -2531,10 +2717,11 @@
           const refs = row._mediaRefs;
           const objectUrl = trackObjectUrl(blob);
 
-          // Jika masih placeholder unduhan bucket private, buat elemen img/video lokal sekarang
+          // Jika masih placeholder unduhan bucket private, buat elemen img/video/dokumen lokal sekarang
+          const mime = String(refs.mime || blob.type || '').toLowerCase();
+          const isDoc = Boolean(refs.isDoc || isDocumentMime(mime, safeName));
           if (!refs.mediaEl && refs.mediaWrap) {
             let nextMediaEl = null;
-            const mime = String(refs.mime || blob.type || '').toLowerCase();
             if (mime.startsWith('image/')) {
               const img = document.createElement('img');
               img.src = objectUrl;
@@ -2551,13 +2738,23 @@
               video.preload = 'metadata';
               video.className = 'media-frame';
               nextMediaEl = video;
+            } else if (isDoc) {
+              const docCard = buildDocumentCard(safeName, blob.size, objectUrl, true);
+              nextMediaEl = docCard.cardEl;
+              refs.docSizeEl = docCard.sizeEl;
+              refs.saveLink = docCard.saveLink;
+              refs.isDoc = true;
             }
             if (nextMediaEl) {
               if (refs.placeholderEl && refs.placeholderEl.parentNode === refs.mediaWrap && typeof refs.mediaWrap.removeChild === 'function') {
                 refs.mediaWrap.removeChild(refs.placeholderEl);
                 refs.placeholderEl = null;
               }
-              if (typeof refs.mediaWrap.insertBefore === 'function' && refs.caption) {
+              if (isDoc && refs.caption && refs.caption.parentNode === refs.mediaWrap && typeof refs.mediaWrap.removeChild === 'function') {
+                refs.mediaWrap.removeChild(refs.caption);
+                refs.caption = null;
+              }
+              if (!isDoc && typeof refs.mediaWrap.insertBefore === 'function' && refs.caption) {
                 refs.mediaWrap.insertBefore(nextMediaEl, refs.caption);
               } else {
                 refs.mediaWrap.appendChild(nextMediaEl);
@@ -2569,10 +2766,13 @@
             refs.mediaEl.src = objectUrl;
           }
 
-          if (refs.meta) {
+          if (isDoc && refs.docSizeEl) {
+            refs.docSizeEl.textContent = `${formatBytes(blob.size)} · cached`;
+          }
+          if (!isDoc && refs.meta) {
             refs.meta.textContent = `[${safeName} · ${formatBytes(blob.size)} · cached]`;
           }
-          if (!refs.saveLink && refs.caption) {
+          if (!isDoc && !refs.saveLink && refs.caption) {
             const saveLink = document.createElement('a');
             saveLink.className = 'media-save-link';
             saveLink.textContent = '[save]';
@@ -2829,7 +3029,7 @@
           if (!(blob instanceof Blob) || blob.size <= 0) return false;
 
           const mime = (parsedMedia.e2ee && parsedMedia.e2ee.mime) || record.mime || blob.type || 'application/octet-stream';
-          const safeName = sanitizeFilename(record.name || deriveFilenameFromUrl(isFetchableUrl ? rawContent : '', mime));
+          const safeName = sanitizeFilename(record.name || parsedMedia.name || deriveFilenameFromUrl(isFetchableUrl ? rawContent : '', mime));
 
           const saved = await dbUpsertMessage({
             remote_id: msgKey,
@@ -5750,8 +5950,14 @@
           return;
         }
 
-        if (!isSupportedMediaMime(file.type)) {
-          logSystem(`// error: hanya file gambar atau video yang didukung (${sanitizeFilename(file.name)}).`, 'error');
+        if (!isSupportedMediaFile(file)) {
+          if (!state.allowDocuments && isDocumentMime(file.type, file.name)) {
+            logSystem(`// error: pengiriman dokumen sedang dinonaktifkan (${sanitizeFilename(file.name)}).`, 'error');
+          } else if (state.allowDocuments) {
+            logSystem(`// error: hanya file gambar, video, PDF, DOC, atau DOCX yang didukung (${sanitizeFilename(file.name)}).`, 'error');
+          } else {
+            logSystem(`// error: hanya file gambar atau video yang didukung (${sanitizeFilename(file.name)}).`, 'error');
+          }
           return;
         }
 
@@ -5760,8 +5966,10 @@
           return;
         }
 
-        const isVideo = file.type.startsWith('video/');
-        const shouldCompress = isCompressibleImage(file);
+        const docMime = getDocumentMime(file);
+        const resolvedMime = docMime || String(file.type || '').toLowerCase() || 'application/octet-stream';
+        const isVideo = resolvedMime.startsWith('video/');
+        const shouldCompress = !docMime && isCompressibleImage(file);
 
         if (isVideo && file.size > MAX_VIDEO_BYTES) {
           logSystem(
@@ -5809,7 +6017,7 @@
         el.mediaBtn.disabled = true;
 
         let uploadBlob = file;
-        let uploadMime = file.type;
+        let uploadMime = resolvedMime;
         let safeName = sanitizeFilename(file.name);
         let uploadedObjectPath = '';
         let insertedServerId = null;
@@ -5872,6 +6080,7 @@
 
           const innerMediaContent = JSON.stringify({
             path: objectPath,
+            name: safeName,
             e2ee: {
               key: encResult.keyB64,
               iv: encResult.ivB64,
@@ -6469,6 +6678,7 @@
         const startRealtime = async () => {
           if (!initSupabase()) return;
           await ensureAuthSession();
+          await fetchAllowDocumentsSetting();
           ensureOnlinePresence();
           await ensureInboxSubscription();
           await fetchAndProcessOfflineMessages();
