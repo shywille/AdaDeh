@@ -1074,6 +1074,7 @@
       const MESSAGES_TABLE = 'messages';
       const CONNECT_REQUESTS_TABLE = 'connect_requests';
       const PROFILES_TABLE = 'profiles';
+      const OFFLINE_MESSAGES_TABLE = 'offline_messages';
       const STORAGE_BUCKET = 'chat-media';
       const ONLINE_PRESENCE_CHANNEL = 'lobby:online';
       const ONLINE_CHECK_TIMEOUT_MS = 2500;
@@ -1082,6 +1083,7 @@
       const DB_VERSION = 3;
       const STORE_NAME = 'messages';
       const MY_ID_STORAGE_KEY = 'adadeh_my_id';
+      const IDENTITY_KEY_STORAGE_KEY = 'adadeh_identity_key_v1';
       const DISMISSED_MISSED_KEY = 'adadeh_dismissed_missed_ids';
       const ROOM_CLEARED_AT_KEY = 'adadeh_room_cleared_at';
       const GLOBAL_CLEARED_AT_KEY = 'adadeh_global_cleared_at';
@@ -1099,6 +1101,10 @@
       const E2EE_MAX_RETRIES = 6;                // Maksimal 6 kali percobaan otomatis
       const E2EE_REPUBLISH_COOLDOWN_MS = 3000;   // Cooldown republish kunci ke DB agar tidak mudah di-spam
       const E2EE_MAX_REPUBLISHES = 3;            // Maksimal 3 kali republish tambahan per sesi
+      const OFFLINE_MSG_MAX_LEN = 50;            // Batas karakter titipan pesan offline
+      const OFFLINE_E2EE_CONTEXT = 'offline-drop';
+      const DEFAULT_INPUT_PLACEHOLDER = 'ketik pesan atau /help...';
+      const OFFLINE_INPUT_PLACEHOLDER = 'tulis titipan pesan (maks 50 karakter)...';
 
       const state = {
         supabase: null,
@@ -1171,6 +1177,12 @@
         e2eeLastRepublishAt: 0,
         e2eeRepublishCount: 0,
         e2eePublishInFlight: null,
+        identityPrivateKey: null,
+        identityPubB64: '',
+        identityKeyPromise: null,
+        offlineDropTarget: null,
+        offlineDropSentTargets: new Set(),
+        offlineMessagesChecking: false,
         totalBytes: 0,
         textEncoder: new TextEncoder(),
         textDecoder: new TextDecoder()
@@ -2862,21 +2874,134 @@
         return true;
       }
 
+      function clearOfflineDropMode() {
+        state.offlineDropTarget = null;
+        if (el.messageInput) {
+          if (typeof el.messageInput.removeAttribute === 'function') {
+            el.messageInput.removeAttribute('maxlength');
+          }
+          el.messageInput.maxLength = -1;
+          el.messageInput.placeholder = DEFAULT_INPUT_PLACEHOLDER;
+        }
+      }
+
+      function enterOfflineDropMode(termId, userId, publicKey, roomId) {
+        state.offlineDropTarget = {
+          termId,
+          userId: String(userId),
+          publicKey: String(publicKey),
+          roomId: roomId || buildRoomId(state.myId, termId)
+        };
+        if (el.messageInput) {
+          if (typeof el.messageInput.setAttribute === 'function') {
+            el.messageInput.setAttribute('maxlength', String(OFFLINE_MSG_MAX_LEN));
+          }
+          el.messageInput.maxLength = OFFLINE_MSG_MAX_LEN;
+          el.messageInput.placeholder = OFFLINE_INPUT_PLACEHOLDER;
+        }
+        logSystem('// user sedang offline. Silahkan kirim titipan pesan (maks 50 karakter).', 'info');
+        if (el.messageInput && typeof el.messageInput.focus === 'function') {
+          el.messageInput.focus();
+        }
+      }
+
+      async function ensureIdentityKeyPair() {
+        if (state.identityPrivateKey && state.identityPubB64) {
+          return true;
+        }
+        if (state.identityKeyPromise) {
+          return state.identityKeyPromise;
+        }
+
+        state.identityKeyPromise = (async () => {
+          if (!window.crypto || !window.crypto.subtle) {
+            console.warn('[identity] Web Crypto API tidak tersedia.');
+            return false;
+          }
+
+          // 1. Coba muat kunci identitas permanen dari localStorage
+          try {
+            const raw = localStorage.getItem(IDENTITY_KEY_STORAGE_KEY);
+            if (raw) {
+              const saved = JSON.parse(raw);
+              if (
+                saved && typeof saved.pubB64 === 'string' && saved.pubB64.length > 20
+                && saved.privJwk && typeof saved.privJwk === 'object'
+                && saved.privJwk.kty === 'EC' && saved.privJwk.crv === 'P-256'
+              ) {
+                const privKey = await window.crypto.subtle.importKey(
+                  'jwk',
+                  saved.privJwk,
+                  { name: 'ECDH', namedCurve: 'P-256' },
+                  false,
+                  ['deriveBits', 'deriveKey']
+                );
+                state.identityPrivateKey = privKey;
+                state.identityPubB64 = saved.pubB64;
+                return true;
+              }
+            }
+          } catch (err) {
+            console.warn('[identity] kunci lokal tidak valid, membuat ulang:', err.message);
+          }
+
+          // 2. Buat pasangan kunci ECDH P-256 baru & simpan lokal
+          try {
+            const generated = await window.crypto.subtle.generateKey(
+              { name: 'ECDH', namedCurve: 'P-256' },
+              true,
+              ['deriveBits', 'deriveKey']
+            );
+            const spki = await window.crypto.subtle.exportKey('spki', generated.publicKey);
+            const privJwk = await window.crypto.subtle.exportKey('jwk', generated.privateKey);
+            const pubB64 = arrayBufferToBase64(spki);
+
+            try {
+              localStorage.setItem(IDENTITY_KEY_STORAGE_KEY, JSON.stringify({ pubB64, privJwk }));
+            } catch (storageErr) {
+              console.warn('[identity] gagal menyimpan kunci ke localStorage:', storageErr.message);
+            }
+
+            // Impor ulang private key sebagai non-extractable di memori runtime
+            const nonExtractablePriv = await window.crypto.subtle.importKey(
+              'jwk',
+              privJwk,
+              { name: 'ECDH', namedCurve: 'P-256' },
+              false,
+              ['deriveBits', 'deriveKey']
+            );
+            state.identityPrivateKey = nonExtractablePriv;
+            state.identityPubB64 = pubB64;
+            return true;
+          } catch (err) {
+            console.warn('[identity] gagal membuat kunci identitas:', err.message);
+            return false;
+          } finally {
+            state.identityKeyPromise = null;
+          }
+        })();
+
+        return state.identityKeyPromise;
+      }
+
       async function syncOwnProfile() {
         if (!state.supabase || !state.authUserId || !state.myId) return false;
-        const syncKey = `${state.authUserId}:${state.myId}`;
+        await ensureIdentityKeyPair();
+        const pubKey = state.identityPubB64 || '';
+        const syncKey = `${state.authUserId}:${state.myId}:${pubKey.slice(0, 16)}`;
         if (state.profileSyncedKey === syncKey) return true;
 
         try {
+          const profilePayload = {
+            user_id: state.authUserId,
+            term_id: state.myId
+          };
+          if (pubKey) {
+            profilePayload.public_key = pubKey;
+          }
           const { error } = await state.supabase
             .from(PROFILES_TABLE)
-            .upsert(
-              {
-                user_id: state.authUserId,
-                term_id: state.myId
-              },
-              { onConflict: 'user_id' }
-            );
+            .upsert(profilePayload, { onConflict: 'user_id' });
           if (error) {
             console.warn('[profiles] gagal upsert profil:', error.message);
             logSystem('// peringatan: gagal memperbarui identitas Anda.', 'error');
@@ -2891,23 +3016,218 @@
         }
       }
 
-      async function lookupProfileUserId(termId) {
-        if (!state.supabase || !termId) return '';
+      async function lookupProfileInfo(termId) {
+        if (!state.supabase || !termId) return null;
         try {
           const { data, error } = await state.supabase
             .from(PROFILES_TABLE)
-            .select('user_id')
+            .select('user_id, public_key')
             .eq('term_id', termId)
             .limit(1)
             .maybeSingle();
           if (error) {
-            console.warn('[profiles] gagal membaca user_id untuk', termId, ':', error.message);
-            return '';
+            console.warn('[profiles] gagal membaca profil untuk', termId, ':', error.message);
+            return null;
           }
-          return data && data.user_id ? String(data.user_id) : '';
+          if (!data || !data.user_id) return null;
+          return {
+            userId: String(data.user_id),
+            publicKey: typeof data.public_key === 'string' && data.public_key.length > 20 ? data.public_key : ''
+          };
         } catch (err) {
-          console.warn('[profiles] gagal membaca user_id untuk', termId, ':', err.message);
-          return '';
+          console.warn('[profiles] gagal membaca profil untuk', termId, ':', err.message);
+          return null;
+        }
+      }
+
+      async function lookupProfileUserId(termId) {
+        const info = await lookupProfileInfo(termId);
+        return info ? info.userId : '';
+      }
+
+      async function sendOfflineDropMessage(rawText) {
+        const target = state.offlineDropTarget;
+        if (!target) return false;
+
+        const text = typeof rawText === 'string' ? rawText.trim() : '';
+        if (!text) return false;
+
+        if (text.length > OFFLINE_MSG_MAX_LEN) {
+          logSystem(`// titipan pesan maksimal ${OFFLINE_MSG_MAX_LEN} karakter (saat ini ${text.length}).`, 'error');
+          return false;
+        }
+
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          logSystem('// error: koneksi internet Anda sedang offline. tidak dapat mengirim titipan pesan.', 'error');
+          return false;
+        }
+
+        if (!state.authUserId) {
+          const ok = await ensureAuthSession();
+          if (!ok || !state.authUserId) return false;
+        }
+        const keyOk = await ensureIdentityKeyPair();
+        if (!keyOk || !state.identityPrivateKey || !state.identityPubB64) {
+          logSystem('// gagal menyiapkan enkripsi titipan pesan.', 'error');
+          return false;
+        }
+
+        let hadExisting = state.offlineDropSentTargets.has(target.userId);
+        if (!hadExisting) {
+          try {
+            const { data: prevRow } = await state.supabase
+              .from(OFFLINE_MESSAGES_TABLE)
+              .select('id')
+              .eq('sender_id', state.authUserId)
+              .eq('receiver_id', target.userId)
+              .limit(1)
+              .maybeSingle();
+            if (prevRow && prevRow.id !== undefined && prevRow.id !== null) {
+              hadExisting = true;
+            }
+          } catch (_) {
+            // abaikan jika select tidak tersedia
+          }
+        }
+
+        try {
+          const sharedKey = await deriveE2eeSharedKey(
+            state.identityPrivateKey,
+            state.identityPubB64,
+            target.publicKey,
+            OFFLINE_E2EE_CONTEXT
+          );
+          const envJson = await encryptWithSharedKey(text, sharedKey);
+          const env = JSON.parse(envJson);
+
+          const { error } = await state.supabase
+            .from(OFFLINE_MESSAGES_TABLE)
+            .upsert(
+              {
+                sender_id: state.authUserId,
+                receiver_id: target.userId,
+                sender_term_id: state.myId,
+                sender_pub_key: state.identityPubB64,
+                ciphertext: env.ct,
+                iv: env.iv
+              },
+              { onConflict: 'sender_id,receiver_id' }
+            );
+
+          if (error) {
+            console.warn('[offline_messages] gagal menyimpan titipan:', error.message);
+            logSystem(`// gagal mengirim titipan pesan ke ${target.termId}. coba lagi.`, 'error');
+            return false;
+          }
+
+          state.offlineDropSentTargets.add(target.userId);
+          if (hadExisting) {
+            logSystem(`// titipan pesan terenkripsi ke ${target.termId} diperbarui (menimpa pesan sebelumnya).`, 'accent');
+          } else {
+            logSystem(`// titipan pesan terenkripsi berhasil dikirim ke ${target.termId}.`, 'accent');
+          }
+          return true;
+        } catch (err) {
+          console.warn('[offline_messages] error enkripsi/kirim:', err.message);
+          logSystem(`// gagal mengirim titipan pesan ke ${target.termId}. coba lagi.`, 'error');
+          return false;
+        }
+      }
+
+      async function fetchAndProcessOfflineMessages() {
+        if (!state.supabase || !state.authUserId || state.offlineMessagesChecking) return;
+        const keyOk = await ensureIdentityKeyPair();
+        if (!keyOk || !state.identityPrivateKey || !state.identityPubB64) return;
+
+        state.offlineMessagesChecking = true;
+        try {
+          const { data, error } = await state.supabase
+            .from(OFFLINE_MESSAGES_TABLE)
+            .select('*')
+            .eq('receiver_id', state.authUserId)
+            .order('created_at', { ascending: true });
+
+          if (error) {
+            console.warn('[offline_messages] gagal membaca titipan:', error.message);
+            return;
+          }
+          if (!Array.isArray(data) || data.length === 0) return;
+
+          let anySaved = false;
+          for (const row of data) {
+            if (!row || !row.sender_pub_key || !row.ciphertext || !row.iv) continue;
+            const senderTermId = row.sender_term_id ? String(row.sender_term_id) : 'peer';
+            try {
+              const sharedKey = await deriveE2eeSharedKey(
+                state.identityPrivateKey,
+                state.identityPubB64,
+                String(row.sender_pub_key),
+                OFFLINE_E2EE_CONTEXT
+              );
+              const plaintext = await decryptWithSharedKey(
+                { iv: row.iv, ct: row.ciphertext },
+                sharedKey
+              );
+
+              const createdAt = row.created_at || new Date().toISOString();
+              const msgRoomId = buildRoomId(state.myId, senderTermId);
+              const remoteId = `offline-${row.id !== undefined && row.id !== null ? row.id : `${row.sender_id}-${createdAt}`}`;
+              const localRecord = {
+                remote_id: remoteId,
+                server_id: null,
+                room_id: msgRoomId,
+                sender_id: row.sender_id || senderTermId,
+                type: 'text',
+                content: plaintext,
+                mime: '',
+                name: '',
+                size: 0,
+                created_at: createdAt,
+                timestamp: parseTimestamp(createdAt)
+              };
+
+              let saved = null;
+              try {
+                saved = await dbUpsertMessage(localRecord);
+                anySaved = anySaved || Boolean(saved);
+              } catch (dbErr) {
+                console.warn('[offline_messages] gagal simpan lokal:', dbErr.message);
+                continue;
+              }
+
+              if (!state.roomId || state.peerId === senderTermId) {
+                logSystem(`// [titipan] ${senderTermId} (${formatDateTime(createdAt)}): ${plaintext}`, 'accent');
+              } else {
+                logSystem(`// ada titipan pesan baru dari ${senderTermId} (tersimpan di riwayat).`, 'info');
+              }
+
+              if (saved) {
+                let delQuery = state.supabase
+                  .from(OFFLINE_MESSAGES_TABLE)
+                  .delete()
+                  .eq('receiver_id', state.authUserId);
+                if (row.id !== undefined && row.id !== null && String(row.id) !== '') {
+                  delQuery = delQuery.eq('id', row.id);
+                } else {
+                  delQuery = delQuery.eq('sender_id', row.sender_id);
+                }
+                const { error: delErr } = await delQuery;
+                if (delErr) {
+                  console.warn('[offline_messages] gagal hapus titipan setelah diterima:', delErr.message);
+                }
+              }
+            } catch (decErr) {
+              console.warn('[offline_messages] gagal dekripsi titipan dari', senderTermId, ':', decErr.message);
+            }
+          }
+
+          if (anySaved) {
+            await refreshStorageUsage();
+          }
+        } catch (err) {
+          console.warn('[offline_messages] error memeriksa titipan:', err.message);
+        } finally {
+          state.offlineMessagesChecking = false;
         }
       }
 
@@ -4609,6 +4929,7 @@
         state.peerId = targetPeerId;
         state.roomId = roomId;
         state.peerUid = options.explicitPeerUid ? String(options.explicitPeerUid) : '';
+        clearOfflineDropMode();
         resetE2eeSessionState();
         state.peerOnline = null;
         state.recentLeaveNotifs.clear();
@@ -5050,6 +5371,7 @@
         }
 
         if (!initSupabase()) return;
+        clearOfflineDropMode();
 
         const targetPeerId = el.peerIdInput.value.trim();
         if (!targetPeerId) {
@@ -5090,11 +5412,12 @@
         if (!isPeerOnline(targetPeerId)) {
           const offlineRoomId = buildRoomId(state.myId, targetPeerId);
           logSystem(`// error: ${targetPeerId} sedang offline atau tidak membuka website. tidak dapat terhubung.`, 'error');
-          const offlineReceiverUid = await lookupProfileUserId(targetPeerId);
-          if (!offlineReceiverUid) {
+          const offlineProfile = await lookupProfileInfo(targetPeerId);
+          if (!offlineProfile || !offlineProfile.userId) {
             console.warn('[connect_requests] receiver_id tidak ditemukan di profiles untuk:', targetPeerId);
             return;
           }
+          const offlineReceiverUid = offlineProfile.userId;
           try {
             await deletePreviousConnectRequests(offlineReceiverUid, ['missed', 'pending', 'accepted']);
             const { error: missedErr } = await state.supabase
@@ -5113,6 +5436,9 @@
             }
           } catch (err) {
             console.warn('[connect_requests] gagal menyimpan notif offline:', err.message);
+          }
+          if (offlineProfile.publicKey) {
+            enterOfflineDropMode(targetPeerId, offlineReceiverUid, offlineProfile.publicKey, offlineRoomId);
           }
           return;
         }
@@ -5752,6 +6078,11 @@
           return;
         }
 
+        if (state.offlineDropTarget) {
+          await sendOfflineDropMessage(trimmed);
+          return;
+        }
+
         await sendTextMessage(trimmed);
       }
 
@@ -5886,9 +6217,10 @@
           logSystem('// koneksi internet kembali aktif.', 'info');
           if (!state.authUserId) {
             await ensureAuthSession();
-          } else if (state.myId && state.profileSyncedKey !== `${state.authUserId}:${state.myId}`) {
+          } else if (state.myId && !state.profileSyncedKey.startsWith(`${state.authUserId}:${state.myId}:`)) {
             await syncOwnProfile();
           }
+          fetchAndProcessOfflineMessages();
           if (state.onlineChannel && typeof state.onlineChannel.track === 'function') {
             try {
               await state.onlineChannel.track({
@@ -5928,6 +6260,7 @@
           if (unloadCleaned) return;
           unloadCleaned = true;
           clearReconnectTimers();
+          clearOfflineDropMode();
           revokeAllObjectUrls();
           cleanupPendingMediaUploadsKeepalive();
           if (state.waitingApproval && state.outgoingRequestId) {
@@ -5998,6 +6331,7 @@
           await ensureAuthSession();
           ensureOnlinePresence();
           await ensureInboxSubscription();
+          await fetchAndProcessOfflineMessages();
         };
 
         if (document.readyState === 'complete' || (window.supabase && typeof window.supabase.createClient === 'function')) {
