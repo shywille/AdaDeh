@@ -1110,7 +1110,6 @@
         peerUid: '',
         pendingRequests: new Map(),
         missedRequests: new Map(),
-        missedIdsByPeer: new Map(),
         dismissedMissedIds: new Set(),
         handledRequestIds: new Set(),
         recentLeaveNotifs: new Map(),
@@ -3256,14 +3255,104 @@
         }
       }
 
+      async function deletePreviousConnectRequests(receiverUid, statuses = ['missed', 'pending']) {
+        if (!state.supabase || !state.authUserId || !receiverUid) return false;
+        try {
+          let query = state.supabase
+            .from(CONNECT_REQUESTS_TABLE)
+            .delete()
+            .eq('sender_id', state.authUserId)
+            .eq('receiver_id', receiverUid);
+          if (Array.isArray(statuses) && statuses.length === 1) {
+            query = query.eq('status', statuses[0]);
+          } else if (Array.isArray(statuses) && statuses.length > 1) {
+            query = query.in('status', statuses);
+          }
+          const { error } = await query;
+          if (error) {
+            console.warn('[connect_requests] gagal menghapus request lama:', error.message);
+            return false;
+          }
+          return true;
+        } catch (err) {
+          console.warn('[connect_requests] gagal menghapus request lama:', err.message);
+          return false;
+        }
+      }
+
+      async function deleteMissedRequestsFromSender(fromId) {
+        if (!state.supabase || !fromId) return false;
+        try {
+          let query = state.supabase
+            .from(CONNECT_REQUESTS_TABLE)
+            .delete()
+            .eq('from_id', fromId)
+            .eq('status', 'missed');
+          if (state.authUserId) {
+            query = query.eq('receiver_id', state.authUserId);
+          } else {
+            query = query.eq('to_id', state.myId);
+          }
+          const { error } = await query;
+          if (error) {
+            console.warn('[connect_requests] gagal menghapus notif offline dari', fromId, ':', error.message);
+            return false;
+          }
+          return true;
+        } catch (err) {
+          console.warn('[connect_requests] gagal menghapus notif offline dari', fromId, ':', err.message);
+          return false;
+        }
+      }
+
+      function isRequestNewer(candidate, existing) {
+        if (!existing) return true;
+        const candTs = parseTimestamp(candidate && candidate.created_at);
+        const existTs = parseTimestamp(existing && existing.created_at);
+        if (candTs !== existTs) return candTs > existTs;
+        const candNum = Number(candidate && candidate.id);
+        const existNum = Number(existing && existing.id);
+        if (Number.isFinite(candNum) && Number.isFinite(existNum) && candNum !== existNum) {
+          return candNum > existNum;
+        }
+        return String((candidate && candidate.id) || '').localeCompare(String((existing && existing.id) || '')) > 0;
+      }
+
+      function getLatestRequestsBySender(requestsIterable) {
+        const latestBySender = new Map();
+        for (const req of requestsIterable) {
+          if (!req || !req.from_id) continue;
+          const prev = latestBySender.get(req.from_id);
+          if (!prev || isRequestNewer(req, prev)) {
+            latestBySender.set(req.from_id, req);
+          }
+        }
+        return Array.from(latestBySender.values());
+      }
+
       function renderIncomingRequestCard(req) {
         const reqId = String(req.id);
-        const existingCard = el.chatArea.querySelector(`[data-req-id="${reqId}"]`);
-        if (existingCard) return;
+        const fromId = String(req.from_id || '');
+        const existingCards = el.chatArea.querySelectorAll('.connect-req-card');
+        for (const existing of existingCards) {
+          if (existing.dataset && existing.dataset.reqId === reqId) return;
+          if (fromId && existing.dataset && existing.dataset.fromId === fromId) {
+            const existingReq = {
+              id: existing.dataset.reqId,
+              created_at: Number(existing.dataset.createdTs) || 0
+            };
+            if (!isRequestNewer(req, existingReq)) {
+              return;
+            }
+            removeRequestCard(existing);
+          }
+        }
 
         const card = document.createElement('div');
         card.className = 'log-entry connect-req-card';
         card.dataset.reqId = reqId;
+        card.dataset.fromId = fromId;
+        card.dataset.createdTs = String(parseTimestamp(req.created_at));
 
         const textEl = document.createElement('span');
         textEl.className = 'connect-req-text';
@@ -3298,82 +3387,29 @@
         scrollToBottom();
       }
 
-      function compareMissedNewestFirst(a, b) {
-        const diff = parseTimestamp(b && b.created_at) - parseTimestamp(a && a.created_at);
-        if (diff !== 0) return diff;
-        const idA = a && a.id !== undefined && a.id !== null ? String(a.id) : '';
-        const idB = b && b.id !== undefined && b.id !== null ? String(b.id) : '';
-        const numA = Number(idA);
-        const numB = Number(idB);
-        if (Number.isFinite(numA) && Number.isFinite(numB) && numA !== numB) {
-          return numB - numA;
-        }
-        return idB.localeCompare(idA);
-      }
-
-      function trackMissedIdForPeer(fromId, reqId) {
-        if (!fromId || !reqId) return;
-        let ids = state.missedIdsByPeer.get(fromId);
-        if (!ids) {
-          ids = new Set();
-          state.missedIdsByPeer.set(fromId, ids);
-        }
-        ids.add(String(reqId));
-      }
-
-      function removeMissedCardsByFromId(fromId) {
-        if (!fromId) return;
-        const cards = el.chatArea.querySelectorAll('.connect-req-card.is-missed');
-        for (const card of cards) {
-          if (card && card.dataset && card.dataset.missedFrom === fromId) {
-            removeRequestCard(card);
-          }
-        }
-      }
-
-      function dismissAllMissedFromPeer(fromId, extraReqId = '') {
-        let changed = false;
-        const tracked = state.missedIdsByPeer.get(fromId);
-        if (tracked) {
-          for (const id of tracked) {
-            if (!state.dismissedMissedIds.has(id)) {
-              state.dismissedMissedIds.add(id);
-              changed = true;
-            }
-          }
-          state.missedIdsByPeer.delete(fromId);
-        }
-        if (extraReqId) {
-          const extraKey = String(extraReqId);
-          if (!state.dismissedMissedIds.has(extraKey)) {
-            state.dismissedMissedIds.add(extraKey);
-            changed = true;
-          }
-        }
-        for (const [id, r] of state.missedRequests.entries()) {
-          if (r && r.from_id === fromId) {
-            state.missedRequests.delete(id);
-            if (!state.dismissedMissedIds.has(id)) {
-              state.dismissedMissedIds.add(id);
-              changed = true;
-            }
-          }
-        }
-        if (changed) {
-          saveDismissedMissedIds();
-        }
-      }
-
       function renderMissedRequestCard(req) {
         const reqId = String(req.id);
-        const existingCard = el.chatArea.querySelector(`[data-missed-id="${reqId}"]`);
-        if (existingCard) return;
-        removeMissedCardsByFromId(req.from_id);
+        const fromId = String(req.from_id || '');
+        const existingCards = el.chatArea.querySelectorAll('.connect-req-card.is-missed');
+        for (const existing of existingCards) {
+          if (existing.dataset && existing.dataset.missedId === reqId) return;
+          if (fromId && existing.dataset && existing.dataset.fromId === fromId) {
+            const existingReq = {
+              id: existing.dataset.missedId,
+              created_at: Number(existing.dataset.createdTs) || 0
+            };
+            if (!isRequestNewer(req, existingReq)) {
+              return;
+            }
+            removeRequestCard(existing);
+          }
+        }
 
         const card = document.createElement('div');
         card.className = 'log-entry connect-req-card is-missed';
         card.dataset.missedId = reqId;
-        card.dataset.missedFrom = req.from_id || '';
+        card.dataset.fromId = fromId;
+        card.dataset.createdTs = String(parseTimestamp(req.created_at));
 
         const textEl = document.createElement('span');
         textEl.className = 'connect-req-text';
@@ -3386,10 +3422,26 @@
         dismissBtn.type = 'button';
         dismissBtn.className = 'term-btn term-btn-dismiss';
         dismissBtn.textContent = '[tutup]';
-        dismissBtn.addEventListener('click', () => {
-          dismissAllMissedFromPeer(req.from_id, reqId);
-          removeMissedCardsByFromId(req.from_id);
-          removeRequestCard(card);
+        dismissBtn.addEventListener('click', async () => {
+          dismissBtn.disabled = true;
+          const targetFromId = req.from_id;
+          for (const [id, item] of Array.from(state.missedRequests.entries())) {
+            if (id === reqId || (item && item.from_id === targetFromId)) {
+              state.missedRequests.delete(id);
+              state.dismissedMissedIds.add(id);
+            }
+          }
+          state.dismissedMissedIds.add(reqId);
+          saveDismissedMissedIds();
+
+          const cards = el.chatArea.querySelectorAll('.connect-req-card.is-missed');
+          for (const c of cards) {
+            if (c === card || (c.dataset && (c.dataset.missedId === reqId || c.dataset.fromId === targetFromId))) {
+              removeRequestCard(c);
+            }
+          }
+
+          await deleteMissedRequestsFromSender(targetFromId);
         });
 
         actionsEl.appendChild(dismissBtn);
@@ -3401,7 +3453,17 @@
 
       function clearNotificationsFromPeer(peerId) {
         if (!peerId) return;
-        dismissAllMissedFromPeer(peerId);
+        let dismissedChanged = false;
+        for (const [reqId, req] of state.missedRequests.entries()) {
+          if (req && req.from_id === peerId) {
+            state.missedRequests.delete(reqId);
+            state.dismissedMissedIds.add(reqId);
+            dismissedChanged = true;
+          }
+        }
+        if (dismissedChanged) {
+          saveDismissedMissedIds();
+        }
         for (const [reqId, req] of state.pendingRequests.entries()) {
           if (req && req.from_id === peerId) {
             state.pendingRequests.delete(reqId);
@@ -3418,35 +3480,11 @@
 
         if (req.status === 'missed') {
           if (state.dismissedMissedIds.has(reqId)) return;
-          const fromId = req.from_id;
-          trackMissedIdForPeer(fromId, reqId);
-
-          // Simpan & tampilkan hanya 1 notif [offline] terbaru per pengirim
-          let currentLatest = null;
-          let currentLatestId = '';
-          for (const [existingId, existingReq] of state.missedRequests.entries()) {
-            if (existingReq && existingReq.from_id === fromId) {
-              if (!currentLatest || compareMissedNewestFirst(existingReq, currentLatest) < 0) {
-                currentLatest = existingReq;
-                currentLatestId = existingId;
-              }
-            }
+          if (!state.missedRequests.has(reqId)) {
+            state.missedRequests.set(reqId, req);
           }
-
-          if (currentLatest && currentLatestId !== reqId && compareMissedNewestFirst(currentLatest, req) <= 0) {
-            return;
-          }
-
-          for (const [existingId, existingReq] of state.missedRequests.entries()) {
-            if (existingReq && existingReq.from_id === fromId && existingId !== reqId) {
-              state.missedRequests.delete(existingId);
-            }
-          }
-          state.missedRequests.set(reqId, req);
-
           // Jangan tampilkan notif missed di dalam room yang sedang aktif
           if (!state.roomId || state.status !== 'connected' || state.peerOnline === false) {
-            removeMissedCardsByFromId(fromId);
             renderMissedRequestCard(req);
           }
           return;
@@ -3464,10 +3502,10 @@
       }
 
       function rerenderPendingRequests() {
-        for (const req of state.missedRequests.values()) {
+        for (const req of getLatestRequestsBySender(state.missedRequests.values())) {
           renderMissedRequestCard(req);
         }
-        for (const req of state.pendingRequests.values()) {
+        for (const req of getLatestRequestsBySender(state.pendingRequests.values())) {
           renderIncomingRequestCard(req);
         }
       }
@@ -3668,8 +3706,7 @@
           if (missedError) {
             console.warn('[connect_requests] gagal memuat notif offline:', missedError.message);
           } else if (Array.isArray(missedData)) {
-            missedData.reverse();
-            for (const req of missedData) {
+            for (const req of getLatestRequestsBySender(missedData)) {
               handleIncomingConnectRequest(req);
             }
           }
@@ -3692,7 +3729,8 @@
           }
 
           if (Array.isArray(data)) {
-            for (const req of data) {
+            const latestPending = getLatestRequestsBySender(data);
+            for (const req of latestPending) {
               // Jika pengirim sudah offline/menutup website, ubah jadi 'missed' agar tidak bisa diklik [YES]
               if (state.onlinePresenceReady && !isPeerOnline(req.from_id)) {
                 await expirePendingRequestInDB(req.id);
@@ -4218,6 +4256,7 @@
             return;
           }
           try {
+            await deletePreviousConnectRequests(offlineReceiverUid, ['missed', 'pending']);
             const { error: missedErr } = await state.supabase
               .from(CONNECT_REQUESTS_TABLE)
               .insert({
@@ -4250,6 +4289,7 @@
 
         let insertedReq = null;
         try {
+          await deletePreviousConnectRequests(targetUserId, ['missed', 'pending']);
           const { data, error } = await state.supabase
             .from(CONNECT_REQUESTS_TABLE)
             .insert({
