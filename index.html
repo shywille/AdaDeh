@@ -3103,11 +3103,13 @@
             .upsert(
               {
                 sender_id: state.authUserId,
-                receiver_id: target.userId,
                 sender_term_id: state.myId,
                 sender_pub_key: state.identityPubB64,
+                receiver_id: target.userId,
+                receiver_term_id: target.termId,
                 ciphertext: env.ct,
-                iv: env.iv
+                iv: env.iv,
+                updated_at: new Date().toISOString()
               },
               { onConflict: 'sender_id,receiver_id' }
             );
