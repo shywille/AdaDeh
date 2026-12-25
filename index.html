@@ -1111,11 +1111,13 @@
         channel: null,
         channelSubscribed: false,
         onlineChannel: null,
+        onlineChannelStarting: false,
         onlineUsers: new Set(),
         onlinePresenceReady: false,
         onlineSyncPromise: null,
         resolveOnlineSync: null,
         inboxChannel: null,
+        inboxChannelStarting: false,
         outgoingReqChannel: null,
         outgoingRequestId: '',
         outgoingRequestPeer: '',
@@ -3975,17 +3977,28 @@
         return state.onlinePresenceReady;
       }
 
-      function ensureOnlinePresence() {
-        if (!state.supabase || !state.myId || state.onlineChannel) return;
+      async function ensureOnlinePresence() {
+        if (!state.supabase || !state.myId || state.onlineChannel || state.onlineChannelStarting) return;
 
+        state.onlineChannelStarting = true;
         state.onlinePresenceReady = false;
         state.onlineSyncPromise = new Promise((resolve) => {
           state.resolveOnlineSync = resolve;
         });
 
+        const authOk = await ensureRealtimeAuth();
+        if (!authOk || state.onlineChannel) {
+          state.onlineChannelStarting = false;
+          if (!authOk) {
+            markOnlineSyncDone(false);
+          }
+          return;
+        }
+
         const onlineChannel = state.supabase
           .channel(ONLINE_PRESENCE_CHANNEL, {
             config: {
+              private: true,
               broadcast: { self: false },
               presence: { key: state.myId }
             }
@@ -4070,14 +4083,26 @@
           });
 
         state.onlineChannel = onlineChannel;
+        state.onlineChannelStarting = false;
       }
 
       async function ensureInboxSubscription() {
-        if (!state.supabase || !state.myId || state.inboxChannel) return;
+        if (!state.supabase || !state.myId || state.inboxChannel || state.inboxChannelStarting) return;
+
+        state.inboxChannelStarting = true;
+        const authOk = await ensureRealtimeAuth();
+        if (!authOk || state.inboxChannel) {
+          state.inboxChannelStarting = false;
+          return;
+        }
 
         // 1. Dengarkan request baru (INSERT) dan pembatalan/update (UPDATE) yang ditujukan ke myId
         const inboxChannel = state.supabase
-          .channel(`inbox:${state.myId}`)
+          .channel(`inbox:${state.myId}`, {
+            config: {
+              private: true
+            }
+          })
           .on(
             'postgres_changes',
             {
@@ -4114,6 +4139,7 @@
           });
 
         state.inboxChannel = inboxChannel;
+        state.inboxChannelStarting = false;
 
         // Tunggu sinkronisasi presence online agar request pending dari pengirim offline tidak tampil sebagai [YES]/[NO]
         await waitForOnlinePresence(ONLINE_CHECK_TIMEOUT_MS);
@@ -4231,8 +4257,15 @@
         state.outgoingRequestId = reqIdStr;
         state.outgoingRequestPeer = targetPeerId;
 
+        const authOk = await ensureRealtimeAuth();
+        if (!authOk || state.outgoingRequestId !== reqIdStr) return;
+
         const reqChannel = state.supabase
-          .channel(`connect-req:${reqIdStr}`)
+          .channel(`connect-req:${reqIdStr}`, {
+            config: {
+              private: true
+            }
+          })
           .on(
             'postgres_changes',
             {
@@ -5964,7 +5997,7 @@
           if (!initSupabase()) return;
           await ensureAuthSession();
           ensureOnlinePresence();
-          ensureInboxSubscription();
+          await ensureInboxSubscription();
         };
 
         if (document.readyState === 'complete' || (window.supabase && typeof window.supabase.createClient === 'function')) {
