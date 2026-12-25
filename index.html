@@ -493,6 +493,10 @@
       color: var(--text);
     }
 
+    .connect-req-card.is-missed.has-drop {
+      align-items: flex-start;
+    }
+
     .term-btn-dismiss {
       background: transparent;
       border-color: var(--border);
@@ -505,7 +509,21 @@
     }
 
     .connect-req-text {
+      flex: 1 1 200px;
       min-width: 0;
+      word-break: break-word;
+    }
+
+    .connect-req-title {
+      min-width: 0;
+      word-break: break-word;
+    }
+
+    .connect-req-drop {
+      margin-top: 4px;
+      padding-left: 3ch;
+      color: var(--teal);
+      font-size: 12.5px;
       word-break: break-word;
     }
 
@@ -1085,6 +1103,7 @@
       const MY_ID_STORAGE_KEY = 'adadeh_my_id';
       const IDENTITY_KEY_STORAGE_KEY = 'adadeh_identity_key_v1';
       const DISMISSED_MISSED_KEY = 'adadeh_dismissed_missed_ids';
+      const OFFLINE_DROPS_KEY = 'adadeh_offline_drops';
       const ROOM_CLEARED_AT_KEY = 'adadeh_room_cleared_at';
       const GLOBAL_CLEARED_AT_KEY = 'adadeh_global_cleared_at';
 
@@ -1182,6 +1201,7 @@
         identityKeyPromise: null,
         offlineDropTarget: null,
         offlineDropSentTargets: new Set(),
+        offlineDropMessages: new Map(),
         offlineMessagesChecking: false,
         totalBytes: 0,
         textEncoder: new TextEncoder(),
@@ -1349,6 +1369,38 @@
         try {
           const trimmed = Array.from(state.dismissedMissedIds).slice(-200);
           localStorage.setItem(DISMISSED_MISSED_KEY, JSON.stringify(trimmed));
+        } catch (_) {
+          // abaikan jika localStorage diblokir
+        }
+      }
+
+      function loadOfflineDropMessages() {
+        try {
+          const raw = localStorage.getItem(OFFLINE_DROPS_KEY);
+          if (!raw) return new Map();
+          const obj = JSON.parse(raw);
+          if (!obj || typeof obj !== 'object') return new Map();
+          const map = new Map();
+          for (const [k, v] of Object.entries(obj)) {
+            if (k && typeof v === 'string' && v) {
+              map.set(k, v);
+            }
+          }
+          return map;
+        } catch (_) {
+          return new Map();
+        }
+      }
+
+      function saveOfflineDropMessages() {
+        try {
+          const obj = {};
+          for (const [k, v] of state.offlineDropMessages.entries()) {
+            if (k && typeof v === 'string' && v) {
+              obj[k] = v;
+            }
+          }
+          localStorage.setItem(OFFLINE_DROPS_KEY, JSON.stringify(obj));
         } catch (_) {
           // abaikan jika localStorage diblokir
         }
@@ -3121,6 +3173,7 @@
           }
 
           state.offlineDropSentTargets.add(target.userId);
+          clearOfflineDropMode();
           if (hadExisting) {
             logSystem(`// titipan pesan terenkripsi ke ${target.termId} diperbarui (menimpa pesan sebelumnya).`, 'accent');
           } else {
@@ -3195,9 +3248,21 @@
                 continue;
               }
 
-              if (!state.roomId || state.peerId === senderTermId) {
-                logSystem(`// [titipan] ${senderTermId} (${formatDateTime(createdAt)}): ${plaintext}`, 'accent');
-              } else {
+              state.offlineDropMessages.set(senderTermId, plaintext);
+              saveOfflineDropMessages();
+
+              const hasMissedForSender = Array.from(state.missedRequests.values()).some(
+                (r) => r && r.from_id === senderTermId
+              );
+              const updatedCard = updateMissedCardDropText(senderTermId);
+
+              if (!hasMissedForSender && !updatedCard) {
+                if (!state.roomId || state.peerId === senderTermId) {
+                  logSystem(`// [titipan] ${senderTermId}: ${plaintext}`, 'accent');
+                } else {
+                  logSystem(`// ada titipan pesan baru dari ${senderTermId} (tersimpan di riwayat).`, 'info');
+                }
+              } else if (state.roomId && state.peerId !== senderTermId) {
                 logSystem(`// ada titipan pesan baru dari ${senderTermId} (tersimpan di riwayat).`, 'info');
               }
 
@@ -4133,6 +4198,63 @@
         scrollToBottom();
       }
 
+      function fillMissedCardText(card, textEl, req) {
+        const fromId = String(req.from_id || '');
+        const titleText = `// [offline] ${req.from_id} ingin connect pada ${formatDateTime(req.created_at)}`;
+        const dropMsg = fromId ? (state.offlineDropMessages.get(fromId) || '') : '';
+
+        textEl.textContent = '';
+        if (Array.isArray(textEl.children)) {
+          textEl.children.length = 0;
+        }
+        if (!dropMsg) {
+          textEl.textContent = titleText;
+          if (card.classList && typeof card.classList.remove === 'function') {
+            card.classList.remove('has-drop');
+          } else if (typeof card.className === 'string') {
+            card.className = card.className.replace(/\bhas-drop\b/g, '').replace(/\s+/g, ' ').trim();
+          }
+          return;
+        }
+
+        const titleEl = document.createElement('div');
+        titleEl.className = 'connect-req-title';
+        titleEl.textContent = titleText;
+
+        const dropEl = document.createElement('div');
+        dropEl.className = 'connect-req-drop';
+        dropEl.textContent = `[titipan] ${dropMsg}`;
+
+        textEl.appendChild(titleEl);
+        textEl.appendChild(dropEl);
+        if (card.classList && typeof card.classList.add === 'function') {
+          card.classList.add('has-drop');
+        } else if (typeof card.className === 'string' && !card.className.includes('has-drop')) {
+          card.className = `${card.className} has-drop`.trim();
+        }
+      }
+
+      function updateMissedCardDropText(fromId) {
+        if (!fromId || !el.chatArea) return false;
+        let updated = false;
+        const cards = el.chatArea.querySelectorAll('.connect-req-card.is-missed');
+        for (const c of cards) {
+          if (c.dataset && c.dataset.fromId === fromId) {
+            const textEl = c.children && c.children[0];
+            if (!textEl) continue;
+            const missedId = c.dataset.missedId;
+            const req = state.missedRequests.get(missedId) || {
+              id: missedId,
+              from_id: fromId,
+              created_at: Number(c.dataset.createdTs) || Date.now()
+            };
+            fillMissedCardText(c, textEl, req);
+            updated = true;
+          }
+        }
+        return updated;
+      }
+
       function renderMissedRequestCard(req) {
         const reqId = String(req.id);
         const fromId = String(req.from_id || '');
@@ -4157,9 +4279,9 @@
         card.dataset.fromId = fromId;
         card.dataset.createdTs = String(parseTimestamp(req.created_at));
 
-        const textEl = document.createElement('span');
+        const textEl = document.createElement('div');
         textEl.className = 'connect-req-text';
-        textEl.textContent = `// [offline] ${req.from_id} ingin connect pada ${formatDateTime(req.created_at)}`;
+        fillMissedCardText(card, textEl, req);
 
         const actionsEl = document.createElement('div');
         actionsEl.className = 'connect-req-actions';
@@ -4179,6 +4301,9 @@
           }
           state.dismissedMissedIds.add(reqId);
           saveDismissedMissedIds();
+          if (targetFromId && state.offlineDropMessages.delete(targetFromId)) {
+            saveOfflineDropMessages();
+          }
 
           const cards = el.chatArea.querySelectorAll('.connect-req-card.is-missed');
           for (const c of cards) {
@@ -4209,6 +4334,9 @@
         }
         if (dismissedChanged) {
           saveDismissedMissedIds();
+        }
+        if (state.offlineDropMessages.delete(peerId)) {
+          saveOfflineDropMessages();
         }
         for (const [reqId, req] of state.pendingRequests.entries()) {
           if (req && req.from_id === peerId) {
@@ -6004,7 +6132,11 @@
         const seqsToDelete = [];
         const nowTs = Date.now();
         let clearedActiveRoom = false;
+        let dropsChanged = false;
         for (const peerId of selectedPeers) {
+          if (state.offlineDropMessages.delete(peerId)) {
+            dropsChanged = true;
+          }
           const group = state.clearStorageGroups.get(peerId);
           if (!group) continue;
           seqsToDelete.push(...group.seqs);
@@ -6021,6 +6153,9 @@
           }
         }
         saveRoomClearedAt();
+        if (dropsChanged) {
+          saveOfflineDropMessages();
+        }
 
         closeConfirmClearModal();
         try {
@@ -6051,6 +6186,10 @@
           await dbClearAll();
           state.globalClearedAt = Math.max(Date.now(), state.clearStorageMaxTs || 0);
           saveGlobalClearedAt();
+          if (state.offlineDropMessages.size > 0) {
+            state.offlineDropMessages.clear();
+            saveOfflineDropMessages();
+          }
           revokeAllObjectUrls();
           state.renderedKeys.clear();
           el.chatArea.innerHTML = '';
@@ -6312,6 +6451,7 @@
 
         state.myId = getOrCreateMyId();
         state.dismissedMissedIds = loadDismissedMissedIds();
+        state.offlineDropMessages = loadOfflineDropMessages();
         state.roomClearedAt = loadRoomClearedAt();
         state.globalClearedAt = loadGlobalClearedAt();
         el.myPeerId.textContent = state.myId;
