@@ -1480,26 +1480,10 @@
         }
       }
 
-      function normalizeStorageObjectPath(rawPath) {
-        if (typeof rawPath !== 'string') return '';
-        let clean = rawPath.trim();
-        if (!clean) return '';
-        if (clean.startsWith('blob:') || clean.startsWith('http://') || clean.startsWith('https://')) return '';
-        clean = clean.split('?')[0].split('#')[0].trim();
-        clean = clean.replace(/^\/+/, '');
-        const bucketPrefix = `${STORAGE_BUCKET}/`;
-        if (clean.startsWith(bucketPrefix)) {
-          clean = clean.slice(bucketPrefix.length);
-        }
-        clean = clean.replace(/^\/+/, '');
-        return isRelativeStoragePath(clean) ? clean : '';
-      }
-
       function resolveStorageObjectPath(content) {
         if (!content || typeof content !== 'string') return '';
-        const normalized = normalizeStorageObjectPath(content);
-        if (normalized) return normalized;
-        return normalizeStorageObjectPath(extractStoragePathFromPublicUrl(content));
+        if (isRelativeStoragePath(content)) return content;
+        return extractStoragePathFromPublicUrl(content);
       }
 
       function arrayBufferToBase64(buffer) {
@@ -2537,39 +2521,19 @@
 
       async function deleteRemoteMediaObject(mediaRef) {
         if (!state.supabase || !mediaRef) return false;
-        const parsedPath = parseMediaPayload(mediaRef).storagePath;
-        const objectPath = normalizeStorageObjectPath(parsedPath || (typeof mediaRef === 'string' ? mediaRef : ''));
-        if (!objectPath) {
-          console.warn('[Supabase Storage] path media tidak valid untuk dihapus:', mediaRef);
-          return false;
-        }
+        const objectPath = parseMediaPayload(mediaRef).storagePath;
+        if (!objectPath) return false;
         try {
-          const { data, error } = await state.supabase.storage
+          const { error } = await state.supabase.storage
             .from(STORAGE_BUCKET)
             .remove([objectPath]);
           if (error) {
-            console.warn('[Supabase Storage] gagal hapus file media:', {
-              bucket: STORAGE_BUCKET,
-              objectPath,
-              error
-            });
-            return false;
-          }
-          if (!Array.isArray(data) || data.length === 0) {
-            console.warn('[Supabase Storage] remove() mengembalikan data kosong (periksa policy SELECT/DELETE storage.objects atau path):', {
-              bucket: STORAGE_BUCKET,
-              objectPath,
-              data
-            });
+            console.warn('[Supabase Storage] gagal hapus file media:', objectPath, error.message);
             return false;
           }
           return true;
         } catch (err) {
-          console.warn('[Supabase Storage] gagal hapus file media:', {
-            bucket: STORAGE_BUCKET,
-            objectPath,
-            error: err
-          });
+          console.warn('[Supabase Storage] gagal hapus file media:', objectPath, err.message);
           return false;
         }
       }
@@ -2615,7 +2579,6 @@
             if (shouldCleanupRemote) {
               await cleanupReceivedRemoteMessage({
                 ...record,
-                content: storagePath || existing.content || record.content,
                 server_id: record.server_id !== undefined && record.server_id !== null
                   ? record.server_id
                   : (existing.server_id !== undefined ? existing.server_id : null)
@@ -2690,10 +2653,7 @@
 
           // Setelah blob aman tersimpan di IndexedDB lokal, hapus file dari Storage lalu hapus baris messages
           if (shouldCleanupRemote) {
-            await cleanupReceivedRemoteMessage({
-              ...record,
-              content: storagePath || record.content
-            });
+            await cleanupReceivedRemoteMessage(record);
           }
           return true;
         } catch (_) {
@@ -4260,16 +4220,16 @@
 
         // Auto-delete pesan teks di Supabase segera setelah berhasil disimpan ke IndexedDB lokal penerima
         if (isFromPeer && record.type === 'text' && savedLocally) {
-          await cleanupReceivedRemoteMessage(record);
+          cleanupReceivedRemoteMessage(record);
           return;
         }
 
         // Untuk media dari peer lain: unduh & simpan blob ke IndexedDB, hapus dari Storage chat-media, lalu hapus baris messages
         if (isFromPeer && merged.type === 'media') {
           if (merged.blob instanceof Blob) {
-            await cleanupReceivedRemoteMessage(record);
+            cleanupReceivedRemoteMessage(record);
           } else {
-            await cacheRemoteMedia(merged, { cleanupRemote: true });
+            cacheRemoteMedia(merged, { cleanupRemote: true });
           }
         }
       }
@@ -4468,12 +4428,12 @@
             // Bersihkan pesan tertunda milik lawan bicara setelah tersimpan di IndexedDB lokal
             if (rec._fromRemote && isFromPeer && rec.server_id !== null) {
               if (rec.type === 'text' && savedLocally) {
-                await cleanupReceivedRemoteMessage(rec);
+                cleanupReceivedRemoteMessage(rec);
               } else if (rec.type === 'media') {
                 if (rec.blob instanceof Blob) {
-                  await cleanupReceivedRemoteMessage(rec);
+                  cleanupReceivedRemoteMessage(rec);
                 } else {
-                  await cacheRemoteMedia(rec, { cleanupRemote: true });
+                  cacheRemoteMedia(rec, { cleanupRemote: true });
                 }
               }
             }
