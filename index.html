@@ -3255,7 +3255,7 @@
         }
       }
 
-      async function deletePreviousConnectRequests(receiverUid, statuses = ['missed', 'pending']) {
+      async function deletePreviousConnectRequests(receiverUid, statuses = ['missed', 'pending', 'accepted']) {
         if (!state.supabase || !state.authUserId || !receiverUid) return false;
         try {
           let query = state.supabase
@@ -4256,7 +4256,7 @@
             return;
           }
           try {
-            await deletePreviousConnectRequests(offlineReceiverUid, ['missed', 'pending']);
+            await deletePreviousConnectRequests(offlineReceiverUid, ['missed', 'pending', 'accepted']);
             const { error: missedErr } = await state.supabase
               .from(CONNECT_REQUESTS_TABLE)
               .insert({
@@ -4289,7 +4289,7 @@
 
         let insertedReq = null;
         try {
-          await deletePreviousConnectRequests(targetUserId, ['missed', 'pending']);
+          await deletePreviousConnectRequests(targetUserId, ['missed', 'pending', 'accepted']);
           const { data, error } = await state.supabase
             .from(CONNECT_REQUESTS_TABLE)
             .insert({
