@@ -1135,6 +1135,8 @@
         reconnectInFlight: false,
         pendingAcks: new Map(),
         recentAckedIds: new Set(),
+        pendingMediaUploads: new Map(),
+        recentMediaDoneIds: new Set(),
         db: null,
         myId: '',
         peerId: '',
@@ -2538,6 +2540,116 @@
         }
       }
 
+      function sendMediaDoneAck(msgId, roomId) {
+        if (!msgId || !roomId || !state.channel || !state.channelSubscribed || state.isReconnecting) return;
+        if (typeof state.channel.send !== 'function') return;
+        try {
+          state.channel.send({
+            type: 'broadcast',
+            event: 'peer-media-done',
+            payload: {
+              msg_id: String(msgId),
+              from_id: state.myId,
+              room_id: roomId,
+              ts: Date.now()
+            }
+          });
+        } catch (_) {
+          // abaikan
+        }
+      }
+
+      function markMediaDoneReceived(msgId) {
+        if (!msgId) return;
+        const key = String(msgId);
+        state.pendingMediaUploads.delete(key);
+        state.recentMediaDoneIds.add(key);
+        if (state.recentMediaDoneIds.size > 100) {
+          const oldest = state.recentMediaDoneIds.values().next().value;
+          state.recentMediaDoneIds.delete(oldest);
+        }
+      }
+
+      function trackPendingMediaUpload(msgKey, serverId, objectPath, roomId) {
+        if (!msgKey || !objectPath) return;
+        const key = String(msgKey);
+        if (state.recentMediaDoneIds.has(key)) {
+          state.recentMediaDoneIds.delete(key);
+          return;
+        }
+        state.pendingMediaUploads.set(key, {
+          serverId: serverId !== undefined && serverId !== null ? serverId : null,
+          objectPath: String(objectPath),
+          roomId: roomId || state.roomId
+        });
+      }
+
+      async function cleanupPendingMediaUploads() {
+        if (!state.pendingMediaUploads || state.pendingMediaUploads.size === 0) return;
+        const items = Array.from(state.pendingMediaUploads.values());
+        state.pendingMediaUploads.clear();
+        state.recentMediaDoneIds.clear();
+        if (!state.supabase) return;
+
+        const paths = items.map((item) => item.objectPath).filter(Boolean);
+        if (paths.length > 0) {
+          try {
+            const { error } = await state.supabase.storage
+              .from(STORAGE_BUCKET)
+              .remove(paths);
+            if (error) {
+              console.warn('[Supabase Storage] gagal hapus media tertunda:', error.message);
+            }
+          } catch (err) {
+            console.warn('[Supabase Storage] gagal hapus media tertunda:', err.message);
+          }
+        }
+
+        for (const item of items) {
+          if (item.serverId !== null && item.serverId !== undefined && String(item.serverId) !== '') {
+            await deleteRemoteMessageRow(item.serverId);
+          }
+        }
+      }
+
+      function cleanupPendingMediaUploadsKeepalive() {
+        if (!state.pendingMediaUploads || state.pendingMediaUploads.size === 0) return;
+        const items = Array.from(state.pendingMediaUploads.values());
+        state.pendingMediaUploads.clear();
+        state.recentMediaDoneIds.clear();
+        if (typeof fetch !== 'function') return;
+
+        const bearerToken = state.authSession && state.authSession.access_token
+          ? state.authSession.access_token
+          : SUPABASE_KEY;
+        const headers = {
+          apikey: SUPABASE_KEY,
+          Authorization: `Bearer ${bearerToken}`
+        };
+
+        for (const item of items) {
+          if (item.objectPath) {
+            try {
+              const encodedPath = item.objectPath.split('/').map(encodeURIComponent).join('/');
+              fetch(`${SUPABASE_URL}/storage/v1/object/${STORAGE_BUCKET}/${encodedPath}`, {
+                method: 'DELETE',
+                keepalive: true,
+                headers
+              }).catch(() => {});
+            } catch (_) {}
+          }
+          if (item.serverId !== null && item.serverId !== undefined && String(item.serverId) !== '') {
+            try {
+              fetch(`${SUPABASE_URL}/rest/v1/${MESSAGES_TABLE}?id=eq.${encodeURIComponent(String(item.serverId))}`, {
+                method: 'DELETE',
+                keepalive: true,
+                headers
+              }).catch(() => {});
+            } catch (_) {}
+          }
+        }
+      }
+
       async function cleanupReceivedRemoteMessage(record) {
         if (!record || isOwnSender(record.sender_id)) return false;
         const serverId = record.server_id !== undefined ? record.server_id : null;
@@ -2554,7 +2666,11 @@
               return false;
             }
           }
-          return await deleteRemoteMessageRow(serverId);
+          const deleted = await deleteRemoteMessageRow(serverId);
+          if (deleted && record.type === 'media') {
+            sendMediaDoneAck(record.remote_id || getMessageKey(record), record.room_id || state.roomId);
+          }
+          return deleted;
         } finally {
           state.cleaningKeys.delete(cleanKey);
         }
@@ -2933,6 +3049,7 @@
         state.roomToken += 1;
         state.channelSubscribed = false;
         state.peerOnline = false;
+        await cleanupPendingMediaUploads();
         await unsubscribeCurrentChannel(false);
         setStatus('disconnected', 'offline');
         if (message) {
@@ -3155,6 +3272,7 @@
             clearReconnectTimers();
             state.peerOnline = false;
             state.roomToken += 1;
+            cleanupPendingMediaUploads();
             unsubscribeCurrentChannel(false);
             setStatus('disconnected', 'offline');
           }
@@ -3262,6 +3380,7 @@
         state.pendingTargetUid = '';
         state.pendingRoomId = '';
         await unsubscribeOutgoingRequestChannel();
+        await cleanupPendingMediaUploads();
         await unsubscribeCurrentChannel(sendLeaveNotice);
         state.roomId = '';
         state.peerId = '';
@@ -4505,6 +4624,15 @@
               notifyPeerJoined(fromId, false, token);
             }
           })
+          .on('broadcast', { event: 'peer-media-done' }, (msg) => {
+            if (token !== state.roomToken || state.channel !== channel || !state.channelSubscribed) return;
+            const payload = msg && msg.payload ? msg.payload : {};
+            const fromId = payload.from_id ? String(payload.from_id) : '';
+            if (!fromId || fromId === state.myId || fromId !== targetPeerId) return;
+            if (payload.msg_id) {
+              markMediaDoneReceived(payload.msg_id);
+            }
+          })
           .on('broadcast', { event: 'peer-alive' }, (msg) => {
             if (token !== state.roomToken || state.channel !== channel || !state.channelSubscribed) return;
             const payload = msg && msg.payload ? msg.payload : {};
@@ -4929,6 +5057,8 @@
         let uploadBlob = file;
         let uploadMime = file.type;
         let safeName = sanitizeFilename(file.name);
+        let uploadedObjectPath = '';
+        let insertedServerId = null;
 
         try {
           // 1. Jika gambar (selain GIF/SVG): resize proporsional maks 1280px & kompres ke JPEG 0.78
@@ -4972,6 +5102,15 @@
           if (uploadError) {
             throw new Error(`upload Storage gagal: ${uploadError.message}`);
           }
+          uploadedObjectPath = objectPath;
+
+          // Jika room berubah/putus saat upload masih berlangsung, hapus file yatim segera
+          if (token !== state.roomToken || state.roomId !== roomId) {
+            await deleteRemoteMediaObject(uploadedObjectPath);
+            uploadedObjectPath = '';
+            hideTransferProgress();
+            return;
+          }
 
           // 3. Bungkus metadata path relatif + kunci sekali pakai dengan shared key ECDH (zero-knowledge di server)
           showTransferProgress(`// mengirim metadata ${safeName}...`, 85);
@@ -5005,6 +5144,7 @@
             throw new Error(`insert pesan gagal: ${insertError.message}`);
           }
 
+          insertedServerId = data && data.id !== undefined ? data.id : null;
           showTransferProgress(`// selesai: ${safeName}`, 100);
           hideTransferProgress();
 
@@ -5016,6 +5156,9 @@
             size: uploadBlob.size,
             blob: uploadBlob
           };
+
+          // Lacak upload media sampai penerima mengirim konfirmasi peer-media-done
+          trackPendingMediaUpload(localRecord.remote_id, insertedServerId, objectPath, roomId);
 
           // 4. Simpan salinan lokal Blob ke IndexedDB agar hemat loading
           try {
@@ -5032,8 +5175,13 @@
               updateRenderedMediaToCached(localRecord.remote_id, uploadBlob, safeName);
             }
             startPendingAck(localRecord.remote_id, state.peerId, roomId, token);
+          } else {
+            await cleanupPendingMediaUploads();
           }
         } catch (err) {
+          if (uploadedObjectPath && insertedServerId === null) {
+            await deleteRemoteMediaObject(uploadedObjectPath);
+          }
           hideTransferProgress();
           logSystem(`// error mengirim media "${safeName}": ${err.message}`, 'error');
         } finally {
@@ -5475,6 +5623,7 @@
           unloadCleaned = true;
           clearReconnectTimers();
           revokeAllObjectUrls();
+          cleanupPendingMediaUploadsKeepalive();
           if (state.waitingApproval && state.outgoingRequestId) {
             expirePendingRequestKeepalive(state.outgoingRequestId);
           }
