@@ -1180,6 +1180,8 @@
         onlineChannel: null,
         onlineChannelStarting: false,
         onlineUsers: new Set(),
+        busyUsers: new Set(),
+        lastTrackedBusy: null,
         onlinePresenceReady: false,
         onlineSyncPromise: null,
         resolveOnlineSync: null,
@@ -2449,6 +2451,8 @@
             updateRoomPeerLabel();
           }
         }
+
+        updateOnlinePresenceBusy();
       }
 
       function showTransferProgress(label, percent) {
@@ -4134,6 +4138,43 @@
         }
       }
 
+      async function declineBusyRequestInDB(reqId) {
+        if (!state.supabase || reqId === undefined || reqId === null || String(reqId) === '') {
+          return false;
+        }
+        try {
+          const { error } = await state.supabase
+            .from(CONNECT_REQUESTS_TABLE)
+            .update({ status: 'declined' })
+            .eq('id', reqId)
+            .eq('status', 'pending');
+          if (error) {
+            console.warn('[connect_requests] gagal menolak request saat sibuk:', error.message);
+            return false;
+          }
+          return true;
+        } catch (err) {
+          console.warn('[connect_requests] gagal menolak request saat sibuk:', err.message);
+          return false;
+        }
+      }
+
+      function declineOtherPendingRequests(exceptFromId = '') {
+        const toDecline = [];
+        for (const [reqId, req] of Array.from(state.pendingRequests.entries())) {
+          if (exceptFromId && req && req.from_id === exceptFromId) continue;
+          state.pendingRequests.delete(reqId);
+          state.handledRequestIds.add(reqId);
+          removeRequestCardById(reqId);
+          if (req && req.id !== undefined && req.id !== null) {
+            toDecline.push(req.id);
+          }
+        }
+        for (const reqId of toDecline) {
+          declineBusyRequestInDB(reqId);
+        }
+      }
+
       async function respondToConnectRequest(req, accepted, cardEl, yesBtn, noBtn) {
         const reqId = String(req.id);
         if (state.handledRequestIds.has(reqId)) return;
@@ -4141,8 +4182,17 @@
         yesBtn.disabled = true;
         noBtn.disabled = true;
 
-        // Jika menerima [YES], pastikan pengirim masih online & request masih 'pending'
+        // Jika menerima [YES], pastikan diri sendiri tidak sedang sibuk/terhubung/menunggu, pengirim masih online & request masih 'pending'
         if (accepted) {
+          if (isSelfBusy()) {
+            state.pendingRequests.delete(reqId);
+            state.handledRequestIds.add(reqId);
+            removeRequestCard(cardEl);
+            await declineBusyRequestInDB(req.id);
+            logSystem('// tidak dapat menerima permintaan saat sedang berada di obrolan lain atau menunggu konfirmasi.', 'error');
+            return;
+          }
+
           if (typeof navigator !== 'undefined' && navigator.onLine === false) {
             yesBtn.disabled = false;
             noBtn.disabled = false;
@@ -4203,15 +4253,7 @@
           }
 
           if (accepted) {
-            const prevOutgoingReqId = state.waitingApproval ? state.outgoingRequestId : '';
-            state.waitingApproval = false;
-            state.pendingTargetPeerId = '';
-            state.pendingTargetUid = '';
-            state.pendingRoomId = '';
-            await unsubscribeOutgoingRequestChannel();
-            if (prevOutgoingReqId) {
-              expirePendingRequestInDB(prevOutgoingReqId);
-            }
+            declineOtherPendingRequests(req.from_id);
             el.peerIdInput.value = req.from_id;
             await enterRoom(req.from_id, {
               explicitRoomId: req.room_id || buildRoomId(state.myId, req.from_id),
@@ -4533,8 +4575,17 @@
 
         if (req.status !== 'pending') return;
         if (state.handledRequestIds.has(reqId)) return;
-        // Abaikan request pending duplikat hanya jika masih benar-benar terhubung aktif dengan peer tersebut
-        if (state.status === 'connected' && state.peerOnline !== false && req.from_id === state.peerId) return;
+
+        if (isSelfBusy()) {
+          // Abaikan diam-diam jika duplikat dari peer aktif/target yang sedang ditunggu; selain itu tolak otomatis agar tidak mengganggu sesi
+          const isSameActivePeer = (state.status === 'connected' && state.peerOnline !== false && req.from_id === state.peerId)
+            || (state.waitingApproval && req.from_id === state.pendingTargetPeerId);
+          if (!isSameActivePeer) {
+            state.handledRequestIds.add(reqId);
+            declineBusyRequestInDB(req.id);
+          }
+          return;
+        }
 
         if (!state.pendingRequests.has(reqId)) {
           state.pendingRequests.set(reqId, req);
@@ -4546,21 +4597,56 @@
         for (const req of getLatestRequestsBySender(state.missedRequests.values())) {
           renderMissedRequestCard(req);
         }
-        for (const req of getLatestRequestsBySender(state.pendingRequests.values())) {
-          renderIncomingRequestCard(req);
+        if (!isSelfBusy()) {
+          for (const req of getLatestRequestsBySender(state.pendingRequests.values())) {
+            renderIncomingRequestCard(req);
+          }
+        }
+      }
+
+      function isSelfBusy() {
+        return Boolean(
+          state.waitingApproval
+          || state.status === 'connected'
+          || state.status === 'connecting'
+          || state.isReconnecting
+          || state.waitingPeerReconnect
+        );
+      }
+
+      function updateOnlinePresenceBusy(force = false) {
+        if (!state.onlineChannel || typeof state.onlineChannel.track !== 'function' || !state.myId) return;
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+        const busy = isSelfBusy();
+        if (!force && state.lastTrackedBusy === busy) return;
+        state.lastTrackedBusy = busy;
+        try {
+          state.onlineChannel.track({
+            user_id: state.myId,
+            online_at: new Date().toISOString(),
+            busy
+          });
+        } catch (_) {
+          // abaikan jika channel belum siap
         }
       }
 
       function syncOnlineUsersFromChannel(channel) {
         if (!channel || typeof channel.presenceState !== 'function') return;
         const ps = channel.presenceState() || {};
-        const next = new Set();
+        const nextOnline = new Set();
+        const nextBusy = new Set();
         for (const [key, entries] of Object.entries(ps)) {
           if (Array.isArray(entries) && entries.length > 0) {
-            next.add(String(key));
+            const id = String(key);
+            nextOnline.add(id);
+            if (entries.some((entry) => Boolean(entry && entry.busy))) {
+              nextBusy.add(id);
+            }
           }
         }
-        state.onlineUsers = next;
+        state.onlineUsers = nextOnline;
+        state.busyUsers = nextBusy;
       }
 
       function markOnlineSyncDone(ready) {
@@ -4580,6 +4666,19 @@
           if (Array.isArray(entries) && entries.length > 0) return true;
         }
         return state.onlineUsers.has(userId);
+      }
+
+      function isPeerBusy(userId) {
+        if (!userId || !state.onlineChannel) return false;
+        if (typeof state.onlineChannel.presenceState === 'function') {
+          const ps = state.onlineChannel.presenceState() || {};
+          const entries = ps[userId];
+          if (Array.isArray(entries) && entries.length > 0) {
+            return entries.some((entry) => Boolean(entry && entry.busy));
+          }
+          return false;
+        }
+        return state.busyUsers.has(userId);
       }
 
       async function waitForOnlinePresence(timeoutMs = ONLINE_CHECK_TIMEOUT_MS) {
@@ -4635,7 +4734,23 @@
           .on('presence', { event: 'join' }, (info) => {
             if (state.onlineChannel !== onlineChannel) return;
             const key = info && info.key ? String(info.key) : '';
-            if (key) state.onlineUsers.add(key);
+            if (!key) return;
+            state.onlineUsers.add(key);
+            if (typeof onlineChannel.presenceState === 'function') {
+              const ps = onlineChannel.presenceState() || {};
+              const entries = ps[key];
+              if (Array.isArray(entries) && entries.some((entry) => Boolean(entry && entry.busy))) {
+                state.busyUsers.add(key);
+              } else {
+                state.busyUsers.delete(key);
+              }
+            } else if (info && Array.isArray(info.newPresences)) {
+              if (info.newPresences.some((entry) => Boolean(entry && entry.busy))) {
+                state.busyUsers.add(key);
+              } else {
+                state.busyUsers.delete(key);
+              }
+            }
           })
           .on('presence', { event: 'leave' }, async (info) => {
             if (state.onlineChannel !== onlineChannel) return;
@@ -4648,6 +4763,7 @@
               }
             }
             state.onlineUsers.delete(key);
+            state.busyUsers.delete(key);
 
             // Jika target permintaan koneksi sedang menunggu lalu menutup website/offline, batalkan otomatis & tandai di DB
             if (state.waitingApproval && state.pendingTargetPeerId === key) {
@@ -4677,11 +4793,14 @@
                 return;
               }
               if (typeof onlineChannel.track === 'function') {
+                const busy = isSelfBusy();
                 try {
                   await onlineChannel.track({
                     user_id: state.myId,
-                    online_at: new Date().toISOString()
+                    online_at: new Date().toISOString(),
+                    busy
                   });
+                  state.lastTrackedBusy = busy;
                 } catch (_) {
                   // abaikan
                 }
@@ -5230,6 +5349,7 @@
         state.recentLeaveNotifs.clear();
         state.renderedKeys.clear();
         clearNotificationsFromPeer(targetPeerId);
+        declineOtherPendingRequests(targetPeerId);
         setStatus('connecting', 'connecting');
 
         if (!state.peerUid) {
@@ -5738,6 +5858,11 @@
           return;
         }
 
+        if (isPeerBusy(targetPeerId)) {
+          logSystem(`// ${targetPeerId} sedang sibuk atau tidak dapat terhubung.`, 'error');
+          return;
+        }
+
         const targetUserId = await lookupProfileUserId(targetPeerId);
         if (!targetUserId) {
           logSystem(`// error: penerima ${targetPeerId} tidak ditemukan.`, 'error');
@@ -5784,7 +5909,9 @@
           state.outgoingRequestId = String(insertedReq.id);
           state.outgoingRequestPeer = targetPeerId;
         }
+        declineOtherPendingRequests(targetPeerId);
         setStatus('connecting', 'waiting');
+        updateOnlinePresenceBusy(true);
         logSystem(`// mengirim permintaan koneksi ke ${targetPeerId}... menunggu konfirmasi`, 'info');
 
         if (insertedReq && insertedReq.id !== undefined) {
@@ -6507,6 +6634,8 @@
           logSystem('// koneksi internet Anda terputus.', 'error');
           state.onlinePresenceReady = false;
           state.onlineUsers.clear();
+          state.busyUsers.clear();
+          state.lastTrackedBusy = null;
           if (state.onlineChannel && typeof state.onlineChannel.untrack === 'function') {
             try { state.onlineChannel.untrack(); } catch (_) {}
           }
@@ -6535,11 +6664,14 @@
           }
           fetchAndProcessOfflineMessages();
           if (state.onlineChannel && typeof state.onlineChannel.track === 'function') {
+            const busy = isSelfBusy();
             try {
               await state.onlineChannel.track({
                 user_id: state.myId,
-                online_at: new Date().toISOString()
+                online_at: new Date().toISOString(),
+                busy
               });
+              state.lastTrackedBusy = busy;
               syncOnlineUsersFromChannel(state.onlineChannel);
               markOnlineSyncDone(true);
             } catch (_) {
