@@ -4186,11 +4186,8 @@
             return;
           }
           if (decResult.status === 'error') {
-            if (isFromPeer) {
-              logSystem('// error: gagal mendekripsi pesan E2EE sesi lama / rusak (dihapus dari server).', 'error');
-              if (state.e2eeSharedKey && baseRecord.server_id !== null && baseRecord.server_id !== undefined) {
-                deleteRemoteMessageRow(baseRecord.server_id);
-              }
+            if (isFromPeer && state.e2eeSharedKey && baseRecord.server_id !== null && baseRecord.server_id !== undefined) {
+              deleteRemoteMessageRow(baseRecord.server_id);
             }
             return;
           }
@@ -4383,7 +4380,6 @@
               continue;
             }
             if (decResult.status === 'error') {
-              logSystem('// error: gagal mendekripsi pesan E2EE sesi lama / rusak (dihapus dari server).', 'error');
               if (state.e2eeSharedKey && rawRec.server_id !== null && rawRec.server_id !== undefined) {
                 deleteRemoteMessageRow(rawRec.server_id);
               }
