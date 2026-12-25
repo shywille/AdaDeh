@@ -2846,6 +2846,15 @@
             state.authSession = nextSession || null;
             state.authUserId = nextUid;
             state.authReady = Boolean(state.authSession && state.authUserId);
+            if (
+              nextSession && nextSession.access_token
+              && state.supabase && state.supabase.realtime
+              && typeof state.supabase.realtime.setAuth === 'function'
+            ) {
+              try {
+                state.supabase.realtime.setAuth(nextSession.access_token);
+              } catch (_) {}
+            }
           });
         }
         return true;
@@ -2956,6 +2965,11 @@
             state.authSession = session;
             state.authUserId = userId;
             state.authReady = true;
+            if (session && session.access_token && state.supabase.realtime && typeof state.supabase.realtime.setAuth === 'function') {
+              try {
+                await state.supabase.realtime.setAuth(session.access_token);
+              } catch (_) {}
+            }
             await syncOwnProfile();
             return true;
           } catch (err) {
@@ -2972,6 +2986,48 @@
         })();
 
         return state.authPromise;
+      }
+
+      async function ensureRealtimeAuth() {
+        if (!state.supabase) return false;
+        let accessToken = state.authSession && state.authSession.access_token
+          ? state.authSession.access_token
+          : '';
+
+        if (!accessToken && state.supabase.auth && typeof state.supabase.auth.getSession === 'function') {
+          try {
+            const { data } = await state.supabase.auth.getSession();
+            const session = data && data.session ? data.session : null;
+            if (session) {
+              state.authSession = session;
+              if (session.user && session.user.id) {
+                state.authUserId = String(session.user.id);
+                state.authReady = true;
+              }
+              accessToken = session.access_token || '';
+            }
+          } catch (_) {
+            // abaikan
+          }
+        }
+
+        if (!accessToken && !(await ensureAuthSession())) {
+          return false;
+        }
+
+        accessToken = state.authSession && state.authSession.access_token
+          ? state.authSession.access_token
+          : accessToken;
+        if (!accessToken) return false;
+
+        if (state.supabase.realtime && typeof state.supabase.realtime.setAuth === 'function') {
+          try {
+            await state.supabase.realtime.setAuth(accessToken);
+          } catch (err) {
+            console.warn('[realtime] setAuth gagal:', err.message);
+          }
+        }
+        return true;
       }
 
       function clearPendingAck(msgId) {
@@ -3238,7 +3294,7 @@
           state.reconnectInFlight = false;
           return;
         }
-        attachRoomChannel(state.roomId, state.peerId, token, { isReconnect: true });
+        await attachRoomChannel(state.roomId, state.peerId, token, { isReconnect: true });
       }
 
       async function syncMissedMessagesAfterReconnect(roomId, expectedToken) {
@@ -4725,19 +4781,32 @@
 
         if (token !== state.roomToken) return false;
 
-        // 3. Aktifkan subscription Supabase Realtime (messages + presence + broadcast leave)
-        attachRoomChannel(roomId, targetPeerId, token, { isReconnect: false });
+        // 3. Aktifkan subscription private channel room (messages + presence + broadcast sinyal)
+        await attachRoomChannel(roomId, targetPeerId, token, { isReconnect: false });
         // 4. Kirim public key ECDH sesi ini ke peer melalui tabel messages
         await publishOwnE2eePubKey(roomId, targetPeerId, token);
         return true;
       }
 
-      function attachRoomChannel(roomId, targetPeerId, token, options = {}) {
+      async function attachRoomChannel(roomId, targetPeerId, token, options = {}) {
         const isReconnect = Boolean(options.isReconnect);
+        const authReady = await ensureRealtimeAuth();
+        if (token !== state.roomToken || state.roomId !== roomId) return null;
+        if (!authReady) {
+          logSystem('// gagal menyiapkan sesi untuk masuk room.', 'error');
+          if (!isReconnect) {
+            setStatus('disconnected', 'offline');
+          } else {
+            state.reconnectInFlight = false;
+            scheduleSelfReconnectRetry(RECONNECT_RETRY_MS);
+          }
+          return null;
+        }
 
         const channel = state.supabase
           .channel(`room:${roomId}`, {
             config: {
+              private: true,
               broadcast: { self: false },
               presence: { key: state.myId }
             }
