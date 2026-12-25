@@ -1110,6 +1110,7 @@
         peerUid: '',
         pendingRequests: new Map(),
         missedRequests: new Map(),
+        missedIdsByPeer: new Map(),
         dismissedMissedIds: new Set(),
         handledRequestIds: new Set(),
         recentLeaveNotifs: new Map(),
@@ -3297,14 +3298,82 @@
         scrollToBottom();
       }
 
+      function compareMissedNewestFirst(a, b) {
+        const diff = parseTimestamp(b && b.created_at) - parseTimestamp(a && a.created_at);
+        if (diff !== 0) return diff;
+        const idA = a && a.id !== undefined && a.id !== null ? String(a.id) : '';
+        const idB = b && b.id !== undefined && b.id !== null ? String(b.id) : '';
+        const numA = Number(idA);
+        const numB = Number(idB);
+        if (Number.isFinite(numA) && Number.isFinite(numB) && numA !== numB) {
+          return numB - numA;
+        }
+        return idB.localeCompare(idA);
+      }
+
+      function trackMissedIdForPeer(fromId, reqId) {
+        if (!fromId || !reqId) return;
+        let ids = state.missedIdsByPeer.get(fromId);
+        if (!ids) {
+          ids = new Set();
+          state.missedIdsByPeer.set(fromId, ids);
+        }
+        ids.add(String(reqId));
+      }
+
+      function removeMissedCardsByFromId(fromId) {
+        if (!fromId) return;
+        const cards = el.chatArea.querySelectorAll('.connect-req-card.is-missed');
+        for (const card of cards) {
+          if (card && card.dataset && card.dataset.missedFrom === fromId) {
+            removeRequestCard(card);
+          }
+        }
+      }
+
+      function dismissAllMissedFromPeer(fromId, extraReqId = '') {
+        let changed = false;
+        const tracked = state.missedIdsByPeer.get(fromId);
+        if (tracked) {
+          for (const id of tracked) {
+            if (!state.dismissedMissedIds.has(id)) {
+              state.dismissedMissedIds.add(id);
+              changed = true;
+            }
+          }
+          state.missedIdsByPeer.delete(fromId);
+        }
+        if (extraReqId) {
+          const extraKey = String(extraReqId);
+          if (!state.dismissedMissedIds.has(extraKey)) {
+            state.dismissedMissedIds.add(extraKey);
+            changed = true;
+          }
+        }
+        for (const [id, r] of state.missedRequests.entries()) {
+          if (r && r.from_id === fromId) {
+            state.missedRequests.delete(id);
+            if (!state.dismissedMissedIds.has(id)) {
+              state.dismissedMissedIds.add(id);
+              changed = true;
+            }
+          }
+        }
+        if (changed) {
+          saveDismissedMissedIds();
+        }
+      }
+
       function renderMissedRequestCard(req) {
         const reqId = String(req.id);
         const existingCard = el.chatArea.querySelector(`[data-missed-id="${reqId}"]`);
         if (existingCard) return;
+        removeMissedCardsByFromId(req.from_id);
 
         const card = document.createElement('div');
         card.className = 'log-entry connect-req-card is-missed';
         card.dataset.missedId = reqId;
+        card.dataset.missedFrom = req.from_id || '';
 
         const textEl = document.createElement('span');
         textEl.className = 'connect-req-text';
@@ -3318,9 +3387,8 @@
         dismissBtn.className = 'term-btn term-btn-dismiss';
         dismissBtn.textContent = '[tutup]';
         dismissBtn.addEventListener('click', () => {
-          state.missedRequests.delete(reqId);
-          state.dismissedMissedIds.add(reqId);
-          saveDismissedMissedIds();
+          dismissAllMissedFromPeer(req.from_id, reqId);
+          removeMissedCardsByFromId(req.from_id);
           removeRequestCard(card);
         });
 
@@ -3333,17 +3401,7 @@
 
       function clearNotificationsFromPeer(peerId) {
         if (!peerId) return;
-        let dismissedChanged = false;
-        for (const [reqId, req] of state.missedRequests.entries()) {
-          if (req && req.from_id === peerId) {
-            state.missedRequests.delete(reqId);
-            state.dismissedMissedIds.add(reqId);
-            dismissedChanged = true;
-          }
-        }
-        if (dismissedChanged) {
-          saveDismissedMissedIds();
-        }
+        dismissAllMissedFromPeer(peerId);
         for (const [reqId, req] of state.pendingRequests.entries()) {
           if (req && req.from_id === peerId) {
             state.pendingRequests.delete(reqId);
@@ -3360,11 +3418,35 @@
 
         if (req.status === 'missed') {
           if (state.dismissedMissedIds.has(reqId)) return;
-          if (!state.missedRequests.has(reqId)) {
-            state.missedRequests.set(reqId, req);
+          const fromId = req.from_id;
+          trackMissedIdForPeer(fromId, reqId);
+
+          // Simpan & tampilkan hanya 1 notif [offline] terbaru per pengirim
+          let currentLatest = null;
+          let currentLatestId = '';
+          for (const [existingId, existingReq] of state.missedRequests.entries()) {
+            if (existingReq && existingReq.from_id === fromId) {
+              if (!currentLatest || compareMissedNewestFirst(existingReq, currentLatest) < 0) {
+                currentLatest = existingReq;
+                currentLatestId = existingId;
+              }
+            }
           }
+
+          if (currentLatest && currentLatestId !== reqId && compareMissedNewestFirst(currentLatest, req) <= 0) {
+            return;
+          }
+
+          for (const [existingId, existingReq] of state.missedRequests.entries()) {
+            if (existingReq && existingReq.from_id === fromId && existingId !== reqId) {
+              state.missedRequests.delete(existingId);
+            }
+          }
+          state.missedRequests.set(reqId, req);
+
           // Jangan tampilkan notif missed di dalam room yang sedang aktif
           if (!state.roomId || state.status !== 'connected' || state.peerOnline === false) {
+            removeMissedCardsByFromId(fromId);
             renderMissedRequestCard(req);
           }
           return;
