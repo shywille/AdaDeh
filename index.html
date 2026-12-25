@@ -5951,9 +5951,7 @@
         }
 
         if (!isSupportedMediaFile(file)) {
-          if (!state.allowDocuments && isDocumentMime(file.type, file.name)) {
-            logSystem(`// error: pengiriman dokumen sedang dinonaktifkan (${sanitizeFilename(file.name)}).`, 'error');
-          } else if (state.allowDocuments) {
+          if (state.allowDocuments) {
             logSystem(`// error: hanya file gambar, video, PDF, DOC, atau DOCX yang didukung (${sanitizeFilename(file.name)}).`, 'error');
           } else {
             logSystem(`// error: hanya file gambar atau video yang didukung (${sanitizeFilename(file.name)}).`, 'error');
