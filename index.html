@@ -3406,7 +3406,6 @@
           }
           if (!Array.isArray(data) || data.length === 0) return;
 
-          let anySaved = false;
           for (const row of data) {
             if (!row || !row.sender_pub_key || !row.ciphertext || !row.iv) continue;
             const senderTermId = row.sender_term_id ? String(row.sender_term_id) : 'peer';
@@ -3422,32 +3421,6 @@
                 sharedKey
               );
 
-              const createdAt = row.created_at || new Date().toISOString();
-              const msgRoomId = buildRoomId(state.myId, senderTermId);
-              const remoteId = `offline-${row.id !== undefined && row.id !== null ? row.id : `${row.sender_id}-${createdAt}`}`;
-              const localRecord = {
-                remote_id: remoteId,
-                server_id: null,
-                room_id: msgRoomId,
-                sender_id: row.sender_id || senderTermId,
-                type: 'text',
-                content: plaintext,
-                mime: '',
-                name: '',
-                size: 0,
-                created_at: createdAt,
-                timestamp: parseTimestamp(createdAt)
-              };
-
-              let saved = null;
-              try {
-                saved = await dbUpsertMessage(localRecord);
-                anySaved = anySaved || Boolean(saved);
-              } catch (dbErr) {
-                console.warn('[offline_messages] gagal simpan lokal:', dbErr.message);
-                continue;
-              }
-
               state.offlineDropMessages.set(senderTermId, plaintext);
               saveOfflineDropMessages();
 
@@ -3460,34 +3433,28 @@
                 if (!state.roomId || state.peerId === senderTermId) {
                   logSystem(`// [titipan] ${senderTermId}: ${plaintext}`, 'accent');
                 } else {
-                  logSystem(`// ada titipan pesan baru dari ${senderTermId} (tersimpan di riwayat).`, 'info');
+                  logSystem(`// ada titipan pesan baru dari ${senderTermId}.`, 'info');
                 }
               } else if (state.roomId && state.peerId !== senderTermId) {
-                logSystem(`// ada titipan pesan baru dari ${senderTermId} (tersimpan di riwayat).`, 'info');
+                logSystem(`// ada titipan pesan baru dari ${senderTermId}.`, 'info');
               }
 
-              if (saved) {
-                let delQuery = state.supabase
-                  .from(OFFLINE_MESSAGES_TABLE)
-                  .delete()
-                  .eq('receiver_id', state.authUserId);
-                if (row.id !== undefined && row.id !== null && String(row.id) !== '') {
-                  delQuery = delQuery.eq('id', row.id);
-                } else {
-                  delQuery = delQuery.eq('sender_id', row.sender_id);
-                }
-                const { error: delErr } = await delQuery;
-                if (delErr) {
-                  console.warn('[offline_messages] gagal hapus titipan setelah diterima:', delErr.message);
-                }
+              let delQuery = state.supabase
+                .from(OFFLINE_MESSAGES_TABLE)
+                .delete()
+                .eq('receiver_id', state.authUserId);
+              if (row.id !== undefined && row.id !== null && String(row.id) !== '') {
+                delQuery = delQuery.eq('id', row.id);
+              } else {
+                delQuery = delQuery.eq('sender_id', row.sender_id);
+              }
+              const { error: delErr } = await delQuery;
+              if (delErr) {
+                console.warn('[offline_messages] gagal hapus titipan setelah diterima:', delErr.message);
               }
             } catch (decErr) {
               console.warn('[offline_messages] gagal dekripsi titipan dari', senderTermId, ':', decErr.message);
             }
-          }
-
-          if (anySaved) {
-            await refreshStorageUsage();
           }
         } catch (err) {
           console.warn('[offline_messages] error memeriksa titipan:', err.message);
