@@ -3745,6 +3745,31 @@
         }
       }
 
+      async function deleteAcceptedConnectRequest(reqId) {
+        if (!state.supabase || reqId === undefined || reqId === null || String(reqId) === '') {
+          return false;
+        }
+        try {
+          let query = state.supabase
+            .from(CONNECT_REQUESTS_TABLE)
+            .delete()
+            .eq('id', reqId)
+            .eq('status', 'accepted');
+          if (state.authUserId) {
+            query = query.eq('sender_id', state.authUserId);
+          }
+          const { error } = await query;
+          if (error) {
+            console.warn('[connect_requests] gagal menghapus baris accepted:', reqId, error.message);
+            return false;
+          }
+          return true;
+        } catch (err) {
+          console.warn('[connect_requests] gagal menghapus baris accepted:', reqId, err.message);
+          return false;
+        }
+      }
+
       async function handleOutgoingRequestUpdate(row, peerId) {
         if (!row || row.id === undefined || row.id === null) return;
         if (String(row.id) !== state.outgoingRequestId) return;
@@ -3758,12 +3783,15 @@
           state.pendingRoomId = '';
           await unsubscribeOutgoingRequestChannel();
           el.peerIdInput.value = peerId;
-          await enterRoom(peerId, {
+          const entered = await enterRoom(peerId, {
             explicitRoomId: acceptedRoomId,
             explicitPeerUid: acceptedPeerUid,
             initialLog: `// ${peerId} menerima koneksi. siap chat!`,
             initialLogVariant: 'accent'
           });
+          if (entered) {
+            await deleteAcceptedConnectRequest(row.id);
+          }
         } else if (row.status === 'declined') {
           await disconnectRoom(false, false);
           logSystem(`// ${peerId} menolak permintaan koneksi.`, 'error');
