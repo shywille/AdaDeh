@@ -1095,6 +1095,10 @@
       const RECONNECT_GRACE_MS = 15000;          // Grace period reconnecting (15 detik) sebelum room putus
       const RECONNECT_RETRY_MS = 2000;           // Interval percobaan reconnect otomatis (2 detik)
       const MSG_ACK_TIMEOUT_MS = 4000;           // Tunggu ACK pesan terkirim 4 detik (tanpa ping idle)
+      const E2EE_RETRY_INTERVAL_MS = 1800;       // Retry pertukaran kunci E2EE tiap 1.8 detik
+      const E2EE_MAX_RETRIES = 6;                // Maksimal 6 kali percobaan otomatis
+      const E2EE_REPUBLISH_COOLDOWN_MS = 3000;   // Cooldown republish kunci ke DB agar tidak mudah di-spam
+      const E2EE_MAX_REPUBLISHES = 3;            // Maksimal 3 kali republish tambahan per sesi
 
       const state = {
         supabase: null,
@@ -1160,6 +1164,11 @@
         e2eeSafetyNumber: '',
         e2eePubKeyPublished: false,
         e2eePendingDecrypt: [],
+        e2eeRetryTimer: null,
+        e2eeRetryCount: 0,
+        e2eeLastRepublishAt: 0,
+        e2eeRepublishCount: 0,
+        e2eePublishInFlight: null,
         totalBytes: 0,
         textEncoder: new TextEncoder(),
         textDecoder: new TextDecoder()
@@ -2120,7 +2129,16 @@
         }
       }
 
+      function clearE2eeRetryTimer() {
+        if (state.e2eeRetryTimer) {
+          clearTimeout(state.e2eeRetryTimer);
+          state.e2eeRetryTimer = null;
+        }
+        state.e2eeRetryCount = 0;
+      }
+
       function resetE2eeSessionState() {
+        clearE2eeRetryTimer();
         state.e2eeKeyPair = null;
         state.e2eeMyPubB64 = '';
         state.e2eePeerPubB64 = '';
@@ -2128,6 +2146,9 @@
         state.e2eeSafetyNumber = '';
         state.e2eePubKeyPublished = false;
         state.e2eePendingDecrypt = [];
+        state.e2eeLastRepublishAt = 0;
+        state.e2eeRepublishCount = 0;
+        state.e2eePublishInFlight = null;
         updateRoomSafetyLabel();
       }
 
@@ -3045,6 +3066,7 @@
 
       async function finishReconnectFailure(message) {
         clearReconnectTimers();
+        clearE2eeRetryTimer();
         state.roomToken += 1;
         state.channelSubscribed = false;
         state.peerOnline = false;
@@ -3310,6 +3332,12 @@
         if (joinedId === state.peerId) {
           state.peerOnline = true;
           updateRoomPeerLabel();
+          // Kirim sinyal wake-up saja (tanpa public key) agar kedua sisi cek tabel messages yang terkunci RLS
+          if (state.e2eeMyPubB64 && state.channelSubscribed && !state.e2eeSharedKey) {
+            broadcastPeerHello(state.channel, state.roomId, true);
+            checkPendingPeerPubKeyInDB(state.roomId, token);
+            scheduleE2eeHandshakeRetry(state.roomId, state.peerId, token);
+          }
         }
         if (!fromSync && !wasOnline && joinedId === state.peerId) {
           logSystem(`// ${joinedId} bergabung ke room.`, 'accent');
@@ -4183,41 +4211,157 @@
         state.outgoingReqChannel = reqChannel;
       }
 
-      async function publishOwnE2eePubKey(roomId, targetPeerId, expectedToken) {
-        if (!state.supabase || !state.authUserId || !state.peerUid || !state.e2eeMyPubB64) return false;
-        if (state.e2eePubKeyPublished) return true;
-        if (expectedToken !== state.roomToken || state.roomId !== roomId) return false;
-
+      function broadcastPeerHello(channel = state.channel, roomId = state.roomId, needKey = false) {
+        if (!channel || !state.channelSubscribed || !roomId) return false;
+        if (typeof channel.send !== 'function') return false;
         try {
-          const payload = {
-            room_id: roomId,
-            sender_id: state.authUserId,
-            receiver_id: state.peerUid,
-            type: 'text',
-            content: JSON.stringify({
-              kind: 'e2ee_pubkey',
-              pub: state.e2eeMyPubB64
-            })
-          };
-          const { error } = await state.supabase
-            .from(MESSAGES_TABLE)
-            .insert(payload)
-            .select()
-            .single();
-          if (error) {
-            console.warn('[e2ee] gagal mengirim kunci publik:', error.message);
-            logSystem(`// peringatan: gagal menyiapkan enkripsi chat dengan ${targetPeerId}.`, 'error');
-            return false;
-          }
-          if (expectedToken === state.roomToken && state.roomId === roomId) {
-            state.e2eePubKeyPublished = true;
-          }
+          channel.send({
+            type: 'broadcast',
+            event: 'peer-hello',
+            payload: {
+              from_id: state.myId,
+              to_id: state.peerId,
+              room_id: roomId,
+              need_key: Boolean(needKey),
+              ts: Date.now()
+            }
+          });
           return true;
-        } catch (err) {
-          console.warn('[e2ee] gagal mengirim kunci publik:', err.message);
-          logSystem(`// peringatan: gagal menyiapkan enkripsi chat dengan ${targetPeerId}.`, 'error');
+        } catch (_) {
           return false;
         }
+      }
+
+      async function checkPendingPeerPubKeyInDB(roomId, expectedToken) {
+        if (!state.supabase || !roomId || state.e2eeSharedKey) return;
+        if (expectedToken !== state.roomToken || state.roomId !== roomId) return;
+        try {
+          const { data, error } = await state.supabase
+            .from(MESSAGES_TABLE)
+            .select('*')
+            .eq('room_id', roomId)
+            .eq('type', 'text')
+            .order('created_at', { ascending: false })
+            .limit(10);
+          if (error || !Array.isArray(data)) return;
+          if (expectedToken !== state.roomToken || state.roomId !== roomId) return;
+
+          for (const row of data) {
+            const rec = normalizeRemoteRow(row);
+            if (isOwnSender(rec.sender_id)) continue;
+            if (state.peerUid && String(rec.sender_id) !== String(state.peerUid)) continue;
+            if (parseE2eePubKeyPayload(rec.content)) {
+              await handlePeerE2eePubKey(rec, roomId, expectedToken);
+              if (state.e2eeSharedKey) break;
+            }
+          }
+        } catch (_) {
+          // abaikan, akan dicoba ulang pada retry berikutnya
+        }
+      }
+
+      function scheduleE2eeHandshakeRetry(roomId, targetPeerId, expectedToken) {
+        if (state.e2eeSharedKey || !state.e2eeMyPubB64) {
+          clearE2eeRetryTimer();
+          return;
+        }
+        if (expectedToken !== state.roomToken || state.roomId !== roomId || state.peerId !== targetPeerId) {
+          clearE2eeRetryTimer();
+          return;
+        }
+        if (state.e2eeRetryTimer) return;
+        if (state.e2eeRetryCount >= E2EE_MAX_RETRIES) return;
+
+        state.e2eeRetryTimer = setTimeout(async () => {
+          state.e2eeRetryTimer = null;
+          if (state.e2eeSharedKey || expectedToken !== state.roomToken || state.roomId !== roomId || state.peerId !== targetPeerId) {
+            clearE2eeRetryTimer();
+            return;
+          }
+          if (state.peerOnline === false) {
+            clearE2eeRetryTimer();
+            return;
+          }
+          state.e2eeRetryCount += 1;
+          if (!state.e2eePubKeyPublished) {
+            await publishOwnE2eePubKey(roomId, targetPeerId, expectedToken);
+          }
+          broadcastPeerHello(state.channel, roomId, true);
+          await checkPendingPeerPubKeyInDB(roomId, expectedToken);
+          if (!state.e2eeSharedKey && state.e2eeRetryCount < E2EE_MAX_RETRIES && expectedToken === state.roomToken) {
+            scheduleE2eeHandshakeRetry(roomId, targetPeerId, expectedToken);
+          }
+        }, E2EE_RETRY_INTERVAL_MS);
+      }
+
+      async function publishOwnE2eePubKey(roomId, targetPeerId, expectedToken, options = {}) {
+        if (!state.supabase || !state.authUserId || !state.peerUid || !state.e2eeMyPubB64) return false;
+        if (expectedToken !== state.roomToken || state.roomId !== roomId) return false;
+        if (state.e2eePublishInFlight) return state.e2eePublishInFlight;
+
+        const forceRepublish = Boolean(options.force);
+        if (state.e2eePubKeyPublished) {
+          if (!forceRepublish) return true;
+          const now = Date.now();
+          if (
+            state.e2eeRepublishCount >= E2EE_MAX_REPUBLISHES
+            || (now - state.e2eeLastRepublishAt) < E2EE_REPUBLISH_COOLDOWN_MS
+          ) {
+            return false;
+          }
+        }
+
+        const task = (async () => {
+          try {
+            const payload = {
+              room_id: roomId,
+              sender_id: state.authUserId,
+              receiver_id: state.peerUid,
+              type: 'text',
+              content: JSON.stringify({
+                kind: 'e2ee_pubkey',
+                pub: state.e2eeMyPubB64
+              })
+            };
+            const { error } = await state.supabase
+              .from(MESSAGES_TABLE)
+              .insert(payload)
+              .select()
+              .single();
+            if (error) {
+              console.warn('[e2ee] gagal mengirim kunci publik:', error.message);
+              if (!forceRepublish) {
+                logSystem(`// peringatan: gagal menyiapkan enkripsi chat dengan ${targetPeerId}.`, 'error');
+              }
+              return false;
+            }
+            if (expectedToken === state.roomToken && state.roomId === roomId) {
+              if (state.e2eePubKeyPublished && forceRepublish) {
+                state.e2eeRepublishCount += 1;
+              }
+              state.e2eePubKeyPublished = true;
+              state.e2eeLastRepublishAt = Date.now();
+              // Beri tahu peer lewat sinyal ringan (tanpa pub key) agar segera membaca tabel messages
+              if (state.channelSubscribed) {
+                broadcastPeerHello(state.channel, roomId, !state.e2eeSharedKey);
+              }
+            }
+            return true;
+          } catch (err) {
+            console.warn('[e2ee] gagal mengirim kunci publik:', err.message);
+            if (!forceRepublish) {
+              logSystem(`// peringatan: gagal menyiapkan enkripsi chat dengan ${targetPeerId}.`, 'error');
+            }
+            return false;
+          } finally {
+            if (state.e2eePublishInFlight === task) {
+              state.e2eePublishInFlight = null;
+            }
+          }
+        })();
+
+        state.e2eePublishInFlight = task;
+        return task;
       }
 
       async function handlePeerE2eePubKey(record, expectedRoomId, expectedToken) {
@@ -4252,6 +4396,7 @@
           state.e2eePeerPubB64 = peerPubB64;
           state.e2eeSharedKey = sharedKey;
           state.e2eeSafetyNumber = safetyNumber;
+          clearE2eeRetryTimer();
           updateRoomSafetyLabel();
 
           if (keyChanged) {
@@ -4282,9 +4427,9 @@
         const baseRecord = normalizeRemoteRow(rawRow);
         const isFromPeer = !isOwnSender(baseRecord.sender_id);
 
-        // Tangani pesan kontrol pertukaran public key ECDH (jangan ditampilkan di chat / disimpan di IndexedDB)
+        // Tangani pesan kontrol pertukaran public key ECDH (hanya dari tabel messages terproteksi RLS)
         if (parseE2eePubKeyPayload(baseRecord.content)) {
-          if (isFromPeer) {
+          if (isFromPeer && (!state.peerUid || String(baseRecord.sender_id) === String(state.peerUid))) {
             await handlePeerE2eePubKey(baseRecord, expectedRoomId, expectedToken);
           }
           return;
@@ -4662,6 +4807,31 @@
             if (!fromId || fromId === state.myId || fromId !== targetPeerId) return;
             notifyPeerJoined(fromId, false, token);
           })
+          .on('broadcast', { event: 'peer-joined' }, (msg) => {
+            if (token !== state.roomToken || state.channel !== channel || !state.channelSubscribed) return;
+            const payload = msg && msg.payload ? msg.payload : {};
+            const fromId = payload.from_id ? String(payload.from_id) : '';
+            if (!fromId || fromId === state.myId || fromId !== targetPeerId) return;
+            if (!state.e2eeSharedKey) {
+              checkPendingPeerPubKeyInDB(roomId, token);
+              broadcastPeerHello(channel, roomId, true);
+              scheduleE2eeHandshakeRetry(roomId, targetPeerId, token);
+            }
+            notifyPeerJoined(fromId, false, token);
+          })
+          .on('broadcast', { event: 'peer-hello' }, (msg) => {
+            if (token !== state.roomToken || state.channel !== channel || !state.channelSubscribed) return;
+            const payload = msg && msg.payload ? msg.payload : {};
+            const fromId = payload.from_id ? String(payload.from_id) : '';
+            if (!fromId || fromId === state.myId || fromId !== targetPeerId) return;
+            if (!state.e2eeSharedKey) {
+              checkPendingPeerPubKeyInDB(roomId, token);
+              scheduleE2eeHandshakeRetry(roomId, targetPeerId, token);
+            }
+            if (payload.need_key && state.e2eeMyPubB64) {
+              publishOwnE2eePubKey(roomId, targetPeerId, token, { force: true });
+            }
+          })
           .on('presence', { event: 'sync' }, () => {
             if (token !== state.roomToken || state.channel !== channel) return;
             if (typeof channel.presenceState !== 'function') return;
@@ -4733,6 +4903,13 @@
               setStatus('connected', 'connected');
               logSystem(`// room ${targetPeerId} siap digunakan`, 'accent');
               el.messageInput.focus();
+              // Umumkan kehadiran via broadcast sinyal saja (kunci publik tetap hanya lewat tabel messages terproteksi RLS)
+              broadcastPeerEvent(channel, 'peer-joined', targetPeerId, roomId);
+              if (state.e2eeMyPubB64 && !state.e2eeSharedKey) {
+                broadcastPeerHello(channel, roomId, true);
+                checkPendingPeerPubKeyInDB(roomId, token);
+                scheduleE2eeHandshakeRetry(roomId, targetPeerId, token);
+              }
             } else if (subStatus === 'CHANNEL_ERROR' || subStatus === 'TIMED_OUT' || subStatus === 'CLOSED') {
               const detail = err && err.message ? ` (${err.message})` : '';
               if (state.isReconnecting) {
