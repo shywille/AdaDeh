@@ -258,6 +258,17 @@
       user-select: all;
     }
 
+    .room-bar .room-safety {
+      color: var(--teal);
+      font-size: 11px;
+      opacity: 0.92;
+      user-select: all;
+    }
+
+    .room-bar .room-safety.is-waiting {
+      color: var(--text-dim, #7a8694);
+    }
+
     .room-bar .peer-online {
       color: var(--teal);
     }
@@ -986,6 +997,7 @@
     <!-- Indikator room aktif -->
     <div class="room-bar" id="roomBar" hidden>
       <span>room: <code id="roomIdLabel">-</code></span>
+      <span class="room-safety" id="roomSafetyLabel" hidden></span>
       <span id="roomPeerLabel">status: -</span>
     </div>
 
@@ -1139,8 +1151,16 @@
         roomClearedAt: {},
         globalClearedAt: 0,
         isUploadingMedia: false,
+        e2eeKeyPair: null,
+        e2eeMyPubB64: '',
+        e2eePeerPubB64: '',
+        e2eeSharedKey: null,
+        e2eeSafetyNumber: '',
+        e2eePubKeyPublished: false,
+        e2eePendingDecrypt: [],
         totalBytes: 0,
-        textEncoder: new TextEncoder()
+        textEncoder: new TextEncoder(),
+        textDecoder: new TextDecoder()
       };
 
       // Cache DOM elements
@@ -1155,6 +1175,7 @@
         statusText: document.getElementById('statusText'),
         roomBar: document.getElementById('roomBar'),
         roomIdLabel: document.getElementById('roomIdLabel'),
+        roomSafetyLabel: document.getElementById('roomSafetyLabel'),
         roomPeerLabel: document.getElementById('roomPeerLabel'),
         chatArea: document.getElementById('chatArea'),
         transferBar: document.getElementById('transferBar'),
@@ -1573,6 +1594,171 @@
         };
       }
 
+      async function generateE2eeSessionKeyPair() {
+        if (!window.crypto || !window.crypto.subtle) {
+          throw new Error('Web Crypto API (crypto.subtle) tidak tersedia di browser ini.');
+        }
+        const keyPair = await window.crypto.subtle.generateKey(
+          { name: 'ECDH', namedCurve: 'P-256' },
+          true,
+          ['deriveBits', 'deriveKey']
+        );
+        const spki = await window.crypto.subtle.exportKey('spki', keyPair.publicKey);
+        return { keyPair, pubB64: arrayBufferToBase64(spki) };
+      }
+
+      async function computeE2eeSafetyNumber(pubA, pubB) {
+        const sorted = [String(pubA), String(pubB)].sort().join(':');
+        const digest = await window.crypto.subtle.digest('SHA-256', state.textEncoder.encode(sorted));
+        const bytes = new Uint8Array(digest);
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const g1 = String(view.getUint32(0, false) % 10000).padStart(4, '0');
+        const g2 = String(view.getUint32(4, false) % 10000).padStart(4, '0');
+        const g3 = String(view.getUint32(8, false) % 10000).padStart(4, '0');
+        return `${g1}-${g2}-${g3}`;
+      }
+
+      async function deriveE2eeSharedKey(myPrivateKey, myPubB64, peerPubB64, roomId) {
+        const peerSpki = base64ToUint8Array(peerPubB64);
+        const peerPublicKey = await window.crypto.subtle.importKey(
+          'spki',
+          peerSpki,
+          { name: 'ECDH', namedCurve: 'P-256' },
+          false,
+          []
+        );
+        const sharedBits = await window.crypto.subtle.deriveBits(
+          { name: 'ECDH', public: peerPublicKey },
+          myPrivateKey,
+          256
+        );
+        const hkdfBaseKey = await window.crypto.subtle.importKey(
+          'raw',
+          sharedBits,
+          { name: 'HKDF' },
+          false,
+          ['deriveKey']
+        );
+        const sortedPubs = [String(myPubB64), String(peerPubB64)].sort().join('|');
+        const saltBuffer = await window.crypto.subtle.digest('SHA-256', state.textEncoder.encode(sortedPubs));
+        const infoBuffer = state.textEncoder.encode(`adadeh-e2ee-v2:${roomId}`);
+        return window.crypto.subtle.deriveKey(
+          {
+            name: 'HKDF',
+            hash: 'SHA-256',
+            salt: saltBuffer,
+            info: infoBuffer
+          },
+          hkdfBaseKey,
+          { name: 'AES-GCM', length: 256 },
+          false,
+          ['encrypt', 'decrypt']
+        );
+      }
+
+      async function encryptWithSharedKey(plainText, sharedKey) {
+        if (!sharedKey) throw new Error('Shared key E2EE belum siap.');
+        const iv = window.crypto.getRandomValues(new Uint8Array(12));
+        const plainBytes = state.textEncoder.encode(String(plainText));
+        const cipherBuffer = await window.crypto.subtle.encrypt(
+          { name: 'AES-GCM', iv },
+          sharedKey,
+          plainBytes
+        );
+        return JSON.stringify({
+          e2ee_v: 2,
+          iv: arrayBufferToBase64(iv),
+          ct: arrayBufferToBase64(cipherBuffer)
+        });
+      }
+
+      async function decryptWithSharedKey(envelope, sharedKey) {
+        if (!sharedKey) throw new Error('Shared key E2EE belum siap.');
+        const ivBytes = base64ToUint8Array(envelope.iv);
+        const ctBytes = base64ToUint8Array(envelope.ct);
+        if (ivBytes.length !== 12 || ctBytes.length < 16) {
+          throw new Error('Amplop E2EE v2 tidak valid.');
+        }
+        const plainBuffer = await window.crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: ivBytes },
+          sharedKey,
+          ctBytes
+        );
+        return state.textDecoder.decode(plainBuffer);
+      }
+
+      function parseE2eePubKeyPayload(rawContent) {
+        if (typeof rawContent !== 'string' || !rawContent) return null;
+        const trimmed = rawContent.trim();
+        if (!trimmed.startsWith('{')) return null;
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && parsed.kind === 'e2ee_pubkey' && typeof parsed.pub === 'string' && parsed.pub.length > 20) {
+            return parsed;
+          }
+        } catch (_) {
+          // bukan JSON
+        }
+        return null;
+      }
+
+      function parseE2eeV2Payload(rawContent) {
+        if (typeof rawContent !== 'string' || !rawContent) return null;
+        const trimmed = rawContent.trim();
+        if (!trimmed.startsWith('{')) return null;
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (
+            parsed && parsed.e2ee_v === 2
+            && typeof parsed.iv === 'string' && parsed.iv
+            && typeof parsed.ct === 'string' && parsed.ct
+          ) {
+            return parsed;
+          }
+        } catch (_) {
+          // bukan JSON
+        }
+        return null;
+      }
+
+      async function decryptRecordIfNeeded(record) {
+        const envelope = parseE2eeV2Payload(record.content);
+        if (!envelope) {
+          return { status: 'plain', record };
+        }
+        if (!state.e2eeSharedKey) {
+          return { status: 'pending', record };
+        }
+        try {
+          const decryptedText = await decryptWithSharedKey(envelope, state.e2eeSharedKey);
+          if (record.type === 'media') {
+            const parsedInner = parseMediaPayload(decryptedText, record.mime);
+            const restoredMime = (parsedInner.e2ee && parsedInner.e2ee.mime)
+              ? parsedInner.e2ee.mime
+              : record.mime;
+            return {
+              status: 'ok',
+              record: {
+                ...record,
+                content: decryptedText,
+                mime: restoredMime,
+                name: deriveFilenameFromUrl('', restoredMime)
+              }
+            };
+          }
+          return {
+            status: 'ok',
+            record: {
+              ...record,
+              content: decryptedText
+            }
+          };
+        } catch (err) {
+          console.warn('[E2EE v2] gagal mendekripsi pesan:', record.remote_id, err.message);
+          return { status: 'error', record };
+        }
+      }
+
       function isSupportedMediaMime(mime) {
         return typeof mime === 'string' && (mime.startsWith('image/') || mime.startsWith('video/'));
       }
@@ -1911,6 +2097,36 @@
       // ==================== RENDER UI & LOG ====================
       function scrollToBottom() {
         el.chatArea.scrollTop = el.chatArea.scrollHeight;
+      }
+
+      function updateRoomSafetyLabel() {
+        if (!el.roomSafetyLabel) return;
+        el.roomSafetyLabel.classList.remove('is-waiting');
+        if (!state.roomId || !state.peerId) {
+          el.roomSafetyLabel.hidden = true;
+          el.roomSafetyLabel.textContent = '';
+          return;
+        }
+        el.roomSafetyLabel.hidden = false;
+        if (state.e2eeSafetyNumber) {
+          el.roomSafetyLabel.textContent = `safety: ${state.e2eeSafetyNumber}`;
+          el.roomSafetyLabel.title = 'Cocokkan kode Safety Number ini dengan lawan bicara untuk memverifikasi enkripsi E2EE.';
+        } else {
+          el.roomSafetyLabel.textContent = 'safety: exchanging...';
+          el.roomSafetyLabel.classList.add('is-waiting');
+          el.roomSafetyLabel.title = 'Sedang bertukar kunci publik ECDH P-256...';
+        }
+      }
+
+      function resetE2eeSessionState() {
+        state.e2eeKeyPair = null;
+        state.e2eeMyPubB64 = '';
+        state.e2eePeerPubB64 = '';
+        state.e2eeSharedKey = null;
+        state.e2eeSafetyNumber = '';
+        state.e2eePubKeyPublished = false;
+        state.e2eePendingDecrypt = [];
+        updateRoomSafetyLabel();
       }
 
       function updateRoomPeerLabel() {
@@ -3050,6 +3266,7 @@
         state.roomId = '';
         state.peerId = '';
         state.peerUid = '';
+        resetE2eeSessionState();
         state.peerOnline = null;
         state.recentLeaveNotifs.clear();
         state.renderedKeys.clear();
@@ -3840,31 +4057,148 @@
         state.outgoingReqChannel = reqChannel;
       }
 
+      async function publishOwnE2eePubKey(roomId, targetPeerId, expectedToken) {
+        if (!state.supabase || !state.authUserId || !state.peerUid || !state.e2eeMyPubB64) return false;
+        if (state.e2eePubKeyPublished) return true;
+        if (expectedToken !== state.roomToken || state.roomId !== roomId) return false;
+
+        try {
+          const payload = {
+            room_id: roomId,
+            sender_id: state.authUserId,
+            receiver_id: state.peerUid,
+            type: 'text',
+            content: JSON.stringify({
+              kind: 'e2ee_pubkey',
+              pub: state.e2eeMyPubB64
+            })
+          };
+          const { error } = await state.supabase
+            .from(MESSAGES_TABLE)
+            .insert(payload)
+            .select()
+            .single();
+          if (error) {
+            logSystem(`// peringatan: gagal mengirim public key E2EE ke ${targetPeerId} (${error.message})`, 'error');
+            return false;
+          }
+          if (expectedToken === state.roomToken && state.roomId === roomId) {
+            state.e2eePubKeyPublished = true;
+          }
+          return true;
+        } catch (err) {
+          logSystem(`// peringatan: gagal mengirim public key E2EE ke ${targetPeerId} (${err.message})`, 'error');
+          return false;
+        }
+      }
+
+      async function handlePeerE2eePubKey(record, expectedRoomId, expectedToken) {
+        if (!record) return;
+        const pubPayload = parseE2eePubKeyPayload(record.content);
+        if (!pubPayload) return;
+
+        // Segera hapus baris pertukaran kunci publik dari server setelah diterima
+        if (record.server_id !== null && record.server_id !== undefined) {
+          deleteRemoteMessageRow(record.server_id);
+        }
+
+        if (expectedToken !== state.roomToken || state.roomId !== expectedRoomId) return;
+        if (!state.e2eeKeyPair || !state.e2eeMyPubB64) return;
+
+        const peerPubB64 = pubPayload.pub;
+        if (state.e2eePeerPubB64 === peerPubB64 && state.e2eeSharedKey) {
+          return;
+        }
+
+        const keyChanged = Boolean(state.e2eePeerPubB64 && state.e2eePeerPubB64 !== peerPubB64);
+        try {
+          const sharedKey = await deriveE2eeSharedKey(
+            state.e2eeKeyPair.privateKey,
+            state.e2eeMyPubB64,
+            peerPubB64,
+            expectedRoomId
+          );
+          const safetyNumber = await computeE2eeSafetyNumber(state.e2eeMyPubB64, peerPubB64);
+          if (expectedToken !== state.roomToken || state.roomId !== expectedRoomId) return;
+
+          state.e2eePeerPubB64 = peerPubB64;
+          state.e2eeSharedKey = sharedKey;
+          state.e2eeSafetyNumber = safetyNumber;
+          updateRoomSafetyLabel();
+
+          if (keyChanged) {
+            logSystem(`// peringatan: kunci E2EE ${state.peerId} berubah! cocokkan ulang safety: ${safetyNumber}`, 'error');
+          } else {
+            logSystem(`// E2EE aktif (ECDH P-256 + AES-GCM 256). safety: ${safetyNumber}`, 'accent');
+          }
+
+          // Proses pesan terenkripsi yang sempat tiba lebih dulu sebelum kunci selesai diturunkan
+          if (state.e2eePendingDecrypt.length > 0) {
+            const queued = state.e2eePendingDecrypt.splice(0, state.e2eePendingDecrypt.length);
+            for (const item of queued) {
+              if (item.token === state.roomToken && item.roomId === state.roomId) {
+                await handleRealtimeInsert(item.rawRow, item.roomId, item.token);
+              }
+            }
+          }
+        } catch (err) {
+          logSystem(`// error menurunkan shared key E2EE: ${err.message}`, 'error');
+        }
+      }
+
       async function handleRealtimeInsert(rawRow, expectedRoomId, expectedToken) {
         if (!rawRow || expectedToken !== state.roomToken || state.roomId !== expectedRoomId) return;
         if (rawRow.room_id && rawRow.room_id !== expectedRoomId) return;
 
-        const record = normalizeRemoteRow(rawRow);
-        const isFromPeer = !isOwnSender(record.sender_id);
-        if (isFromPeer) {
-          sendMessageAck(record.remote_id, expectedRoomId);
+        const baseRecord = normalizeRemoteRow(rawRow);
+        const isFromPeer = !isOwnSender(baseRecord.sender_id);
+
+        // Tangani pesan kontrol pertukaran public key ECDH (jangan ditampilkan di chat / disimpan di IndexedDB)
+        if (parseE2eePubKeyPayload(baseRecord.content)) {
+          if (isFromPeer) {
+            await handlePeerE2eePubKey(baseRecord, expectedRoomId, expectedToken);
+          }
+          return;
         }
-        if (state.renderedKeys.has(record.remote_id)) {
+
+        if (isFromPeer) {
+          sendMessageAck(baseRecord.remote_id, expectedRoomId);
+        }
+        if (state.renderedKeys.has(baseRecord.remote_id)) {
           return;
         }
 
         // Cek apakah sudah ada versi lokal (mis. salinan blob saat pengirim baru upload)
-        const cached = await dbFindByRemoteId(record.remote_id);
+        const cached = await dbFindByRemoteId(baseRecord.remote_id);
         if (expectedToken !== state.roomToken || state.roomId !== expectedRoomId) return;
 
         // Jika tab ini sedang mengunggah media milik sendiri, tunggu sendMediaFile() merender & menyimpan blob asli
-        if (!isFromPeer && record.type === 'media' && !cached && state.isUploadingMedia) {
+        if (!isFromPeer && baseRecord.type === 'media' && !cached && state.isUploadingMedia) {
           return;
+        }
+
+        let record = baseRecord;
+        if (!cached) {
+          const decResult = await decryptRecordIfNeeded(baseRecord);
+          if (expectedToken !== state.roomToken || state.roomId !== expectedRoomId) return;
+          if (decResult.status === 'pending') {
+            state.e2eePendingDecrypt.push({ rawRow, roomId: expectedRoomId, token: expectedToken });
+            return;
+          }
+          if (decResult.status === 'error') {
+            if (isFromPeer) {
+              logSystem('// error: gagal mendekripsi pesan E2EE (kunci tidak cocok atau data rusak).', 'error');
+            }
+            return;
+          }
+          record = decResult.record;
         }
 
         const merged = cached
           ? {
               ...record,
+              content: cached.content || record.content,
+              mime: cached.mime || record.mime,
               blob: cached.blob instanceof Blob ? cached.blob : undefined,
               size: cached.blob instanceof Blob ? cached.blob.size : (cached.size || 0),
               name: cached.name || record.name
@@ -3911,6 +4245,7 @@
         state.peerId = targetPeerId;
         state.roomId = roomId;
         state.peerUid = options.explicitPeerUid ? String(options.explicitPeerUid) : '';
+        resetE2eeSessionState();
         state.peerOnline = null;
         state.recentLeaveNotifs.clear();
         state.renderedKeys.clear();
@@ -3921,6 +4256,17 @@
           const resolvedUid = await lookupProfileUserId(targetPeerId);
           if (token !== state.roomToken) return false;
           state.peerUid = resolvedUid;
+        }
+
+        // Generate key pair ECDH P-256 baru untuk sesi room ini (private key hanya di memori)
+        try {
+          const kp = await generateE2eeSessionKeyPair();
+          if (token !== state.roomToken) return false;
+          state.e2eeKeyPair = kp.keyPair;
+          state.e2eeMyPubB64 = kp.pubB64;
+          updateRoomSafetyLabel();
+        } catch (err) {
+          logSystem(`// error: gagal membuat kunci E2EE sesi (${err.message}).`, 'error');
         }
 
         el.chatArea.innerHTML = '';
@@ -3978,26 +4324,66 @@
         }
 
         const clearedCutoff = getRoomClearedCutoff(roomId);
-        let newFromRemote = 0;
+        // Pass 1: proses public key ECDH milik peer terlebih dahulu & buang semua pesan kontrol e2ee_pubkey
+        const chatRemoteRecords = [];
         for (const rec of remoteRecords) {
-          const existing = mergedMap.get(rec.remote_id);
+          if (parseE2eePubKeyPayload(rec.content)) {
+            if (!isOwnSender(rec.sender_id)) {
+              await handlePeerE2eePubKey(rec, roomId, token);
+              if (token !== state.roomToken) return false;
+            }
+            continue;
+          }
+          chatRemoteRecords.push(rec);
+        }
+
+        // Pass 2: gabungkan pesan chat lokal + remote (dekripsi e2ee_v: 2 bila diperlukan)
+        let newFromRemote = 0;
+        for (const rawRec of chatRemoteRecords) {
+          const existing = mergedMap.get(rawRec.remote_id);
           if (existing) {
-            mergedMap.set(rec.remote_id, {
-              ...rec,
+            mergedMap.set(rawRec.remote_id, {
+              ...rawRec,
               ...existing,
-              server_id: rec.server_id !== null ? rec.server_id : (existing.server_id || null),
+              content: existing.content,
+              mime: existing.mime || rawRec.mime,
+              server_id: rawRec.server_id !== null ? rawRec.server_id : (existing.server_id || null),
               blob: existing.blob instanceof Blob ? existing.blob : undefined,
-              size: existing.blob instanceof Blob ? existing.blob.size : (existing.size || rec.size || 0),
-              name: existing.name || rec.name,
+              size: existing.blob instanceof Blob ? existing.blob.size : (existing.size || rawRec.size || 0),
+              name: existing.name || rawRec.name,
               _fromRemote: true,
               _hadLocal: true
             });
           } else {
             // Jangan impor ulang pesan milik sendiri yang sudah dihapus lokal
-            if (isOwnSender(rec.sender_id)) continue;
+            if (isOwnSender(rawRec.sender_id)) continue;
             // Jangan impor ulang pesan lama dari sebelum clear storage lokal dijalankan
-            const recTs = parseTimestamp(rec.created_at || rec.timestamp);
+            const recTs = parseTimestamp(rawRec.created_at || rawRec.timestamp);
             if (clearedCutoff > 0 && recTs <= clearedCutoff) continue;
+
+            const decResult = await decryptRecordIfNeeded(rawRec);
+            if (token !== state.roomToken) return false;
+            if (decResult.status === 'pending') {
+              state.e2eePendingDecrypt.push({
+                rawRow: {
+                  id: rawRec.server_id,
+                  room_id: rawRec.room_id,
+                  sender_id: rawRec.sender_id,
+                  type: rawRec.type,
+                  content: rawRec.content,
+                  mime: rawRec.mime,
+                  created_at: rawRec.created_at
+                },
+                roomId,
+                token
+              });
+              continue;
+            }
+            if (decResult.status === 'error') {
+              logSystem('// error: gagal mendekripsi pesan E2EE (kunci tidak cocok atau data rusak).', 'error');
+              continue;
+            }
+            const rec = decResult.record;
 
             newFromRemote += 1;
             mergedMap.set(rec.remote_id, {
@@ -4060,6 +4446,8 @@
 
         // 3. Aktifkan subscription Supabase Realtime (messages + presence + broadcast leave)
         attachRoomChannel(roomId, targetPeerId, token, { isReconnect: false });
+        // 4. Kirim public key ECDH sesi ini ke peer melalui tabel messages
+        await publishOwnE2eePubKey(roomId, targetPeerId, token);
         return true;
       }
 
@@ -4395,12 +4783,25 @@
           return;
         }
 
+        if (!state.e2eeSharedKey) {
+          logSystem('// menunggu pertukaran kunci E2EE selesai sebelum mengirim pesan...', 'info');
+          return;
+        }
+
+        let encryptedContent = '';
+        try {
+          encryptedContent = await encryptWithSharedKey(text, state.e2eeSharedKey);
+        } catch (encErr) {
+          logSystem(`// error mengenkripsi pesan: ${encErr.message}`, 'error');
+          return;
+        }
+
         const payload = {
           room_id: roomId,
           sender_id: state.authUserId,
           receiver_id: receiverUid,
           type: 'text',
-          content: text
+          content: encryptedContent
         };
 
         try {
@@ -4417,14 +4818,19 @@
 
           if (token !== state.roomToken || state.roomId !== roomId) return;
 
-          const record = data
-            ? normalizeRemoteRow(data)
-            : normalizeRemoteRow({
-                ...payload,
-                created_at: new Date().toISOString()
-              });
+          const record = {
+            ...(data
+              ? normalizeRemoteRow(data)
+              : normalizeRemoteRow({
+                  ...payload,
+                  created_at: new Date().toISOString()
+                })),
+            content: text
+          };
 
-          renderMessage(record, true);
+          if (!state.renderedKeys.has(record.remote_id)) {
+            renderMessage(record, true);
+          }
           startPendingAck(record.remote_id, state.peerId, roomId, token);
           try {
             await dbUpsertMessage(record);
@@ -4510,6 +4916,11 @@
           return;
         }
 
+        if (!state.e2eeSharedKey) {
+          logSystem('// menunggu pertukaran kunci E2EE selesai sebelum mengirim media...', 'info');
+          return;
+        }
+
         state.isUploadingMedia = true;
         el.mediaBtn.disabled = true;
 
@@ -4560,10 +4971,10 @@
             throw new Error(`upload Storage gagal: ${uploadError.message}`);
           }
 
-          // 3. Simpan metadata path relatif + kunci E2EE di payload messages (tanpa kolom DB baru & tanpa getPublicUrl)
+          // 3. Bungkus metadata path relatif + kunci sekali pakai dengan shared key ECDH (zero-knowledge di server)
           showTransferProgress(`// mengirim metadata ${safeName}...`, 85);
 
-          const messageContent = JSON.stringify({
+          const innerMediaContent = JSON.stringify({
             path: objectPath,
             e2ee: {
               key: encResult.keyB64,
@@ -4571,14 +4982,15 @@
               mime: originalMime
             }
           });
+          const encryptedMetaContent = await encryptWithSharedKey(innerMediaContent, state.e2eeSharedKey);
 
           const payload = {
             room_id: roomId,
             sender_id: state.authUserId,
             receiver_id: receiverUid,
             type: 'media',
-            content: messageContent,
-            mime: originalMime
+            content: encryptedMetaContent,
+            mime: 'application/octet-stream'
           };
 
           const { data, error: insertError } = await state.supabase
