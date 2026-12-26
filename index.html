@@ -6277,7 +6277,8 @@
           showTransferProgress(`// mengenkripsi ${safeName}...`, 40);
           const encResult = await encryptMediaBlob(uploadBlob);
           const originalMime = uploadMime || encResult.mimeType || 'application/octet-stream';
-          const objectPath = `${generateUuid()}/${generateUuid()}.bin`;
+          const basePath = `${generateUuid()}/${generateUuid()}.bin`;
+          const objectPath = docMime ? `docs/${basePath}` : basePath;
           showTransferProgress(`// mengunggah ${safeName}...`, 55);
 
           const { error: uploadError } = await state.supabase.storage
@@ -6289,6 +6290,20 @@
             });
 
           if (uploadError) {
+            const statusCode = Number(uploadError.statusCode || uploadError.status || 0);
+            const msgLower = String(uploadError.message || '').toLowerCase();
+            const isRlsDenied = statusCode === 403
+              || statusCode === 401
+              || msgLower.includes('row-level security')
+              || msgLower.includes('policy')
+              || msgLower.includes('permission')
+              || msgLower.includes('unauthorized')
+              || msgLower.includes('forbidden');
+            if (docMime && isRlsDenied) {
+              const deniedErr = new Error(`upload dokumen ditolak: ${uploadError.message}`);
+              deniedErr.code = 'DOC_UPLOAD_DENIED';
+              throw deniedErr;
+            }
             throw new Error(`upload Storage gagal: ${uploadError.message}`);
           }
           uploadedObjectPath = objectPath;
@@ -6375,7 +6390,11 @@
           }
           hideTransferProgress();
           console.warn('[media] gagal mengirim media:', safeName, err.message);
-          logSystem(`// gagal mengirim media "${safeName}". coba lagi.`, 'error');
+          if (err && err.code === 'DOC_UPLOAD_DENIED') {
+            logSystem('// error: akses upload dokumen ditolak oleh server.', 'error');
+          } else {
+            logSystem(`// gagal mengirim media "${safeName}". coba lagi.`, 'error');
+          }
         } finally {
           state.isUploadingMedia = false;
           el.mediaBtn.disabled = false;
