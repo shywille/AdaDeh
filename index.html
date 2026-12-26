@@ -183,68 +183,50 @@
       white-space: nowrap;
     }
 
-    .my-id-value {
-      color: var(--teal);
-      font-weight: 600;
+    .my-id-box {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
       background: #131919;
       border: 1px solid var(--border);
       padding: 3px 8px;
       border-radius: var(--radius);
+      white-space: nowrap;
+    }
+
+    .my-id-value {
+      color: var(--teal);
+      font-weight: 600;
       user-select: all;
       white-space: nowrap;
     }
 
-    .my-id-value.is-vip {
-      color: #f2cf84;
-      border-color: #8f6e24;
-      background: #1a1509;
-      animation: vipIdGlow 1.4s ease-in-out infinite;
-    }
-
     .vip-badge {
-      display: inline-flex;
-      align-items: center;
-      padding: 2px 6px;
-      border: 1px solid #9c7a2b;
-      border-radius: var(--radius);
-      background: #1c1608;
-      color: #ffd875;
       font-size: 11px;
       font-weight: 600;
-      line-height: 1.3;
+      line-height: 1.2;
       white-space: nowrap;
       flex-shrink: 0;
-      animation: vipBlink 1.1s ease-in-out infinite;
+      user-select: none;
     }
 
     .vip-badge[hidden] {
       display: none;
     }
 
-    @keyframes vipBlink {
-      0%, 100% {
-        opacity: 1;
-        color: #ffe08a;
-        border-color: #d4a63a;
-        box-shadow: 0 0 8px rgba(229, 192, 123, 0.55);
-      }
-      50% {
-        opacity: 0.35;
-        color: #a68232;
-        border-color: #5c4616;
-        box-shadow: none;
-      }
+    @keyframes vipRgbText {
+      0%   { color: #ff5555; }
+      17%  { color: #f1fa8c; }
+      33%  { color: #50fa7b; }
+      50%  { color: #4ec9b0; }
+      67%  { color: #569cd6; }
+      83%  { color: #ff79c6; }
+      100% { color: #ff5555; }
     }
 
-    @keyframes vipIdGlow {
-      0%, 100% {
-        border-color: #c99d36;
-        box-shadow: 0 0 8px rgba(229, 192, 123, 0.38);
-      }
-      50% {
-        border-color: #5e4818;
-        box-shadow: none;
-      }
+    .my-id-box.is-vip .my-id-value,
+    .my-id-box.is-vip .vip-badge {
+      animation: vipRgbText 2.4s linear infinite;
     }
 
     .status-badge {
@@ -1071,8 +1053,10 @@
     <section class="connection-bar" aria-label="Pengaturan koneksi chat">
       <div class="conn-group conn-group-id">
         <span class="conn-label">id:</span>
-        <code class="my-id-value" id="myPeerId">loading...</code>
-        <span class="vip-badge" id="vipBadge" hidden>[VIP]</span>
+        <span class="my-id-box" id="myIdBox">
+          <code class="my-id-value" id="myPeerId">loading...</code>
+          <span class="vip-badge" id="vipBadge" hidden>[VIP]</span>
+        </span>
         <button type="button" class="term-btn" id="copyIdBtn" disabled>copy</button>
       </div>
 
@@ -1315,6 +1299,7 @@
       const el = {
         storageValue: document.getElementById('storageValue'),
         clearStorageBtn: document.getElementById('clearStorageBtn'),
+        myIdBox: document.getElementById('myIdBox'),
         myPeerId: document.getElementById('myPeerId'),
         vipBadge: document.getElementById('vipBadge'),
         copyIdBtn: document.getElementById('copyIdBtn'),
@@ -1977,8 +1962,8 @@
         if (el.vipBadge) {
           el.vipBadge.hidden = !state.isVipUser;
         }
-        if (el.myPeerId && el.myPeerId.classList && typeof el.myPeerId.classList.toggle === 'function') {
-          el.myPeerId.classList.toggle('is-vip', Boolean(state.isVipUser));
+        if (el.myIdBox && el.myIdBox.classList && typeof el.myIdBox.classList.toggle === 'function') {
+          el.myIdBox.classList.toggle('is-vip', Boolean(state.isVipUser));
         }
       }
 
